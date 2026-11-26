@@ -20,6 +20,10 @@ package local
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
+	"errors"
 	"log/slog"
 	"slices"
 	"time"
@@ -32,6 +36,7 @@ import (
 	"github.com/gravitational/teleport/api/types"
 	"github.com/gravitational/teleport/api/utils/retryutils"
 	"github.com/gravitational/teleport/lib/backend"
+	"github.com/gravitational/teleport/lib/modules"
 	"github.com/gravitational/teleport/lib/services"
 )
 
@@ -73,6 +78,12 @@ func (s *DynamicAccessService) CreateAccessRequestV2(ctx context.Context, req ty
 	if err != nil {
 		return nil, trace.Wrap(err)
 	}
+	if claimKey, claimExpiry, ok := rentARootClaim(req); ok {
+		if err := s.createRentARootAccessRequest(ctx, req, item, claimKey, claimExpiry); err != nil {
+			return nil, trace.Wrap(err)
+		}
+		return req, nil
+	}
 	if _, err := s.Create(ctx, item); err != nil {
 		return nil, trace.Wrap(err)
 	}
@@ -108,6 +119,28 @@ func (s *DynamicAccessService) SetAccessRequestState(ctx context.Context, params
 		if err != nil {
 			return nil, trace.Wrap(err)
 		}
+		isRentARoot := isRentARootAccessRequest(req)
+		isInitialRentARootApproval := isRentARoot && req.GetState().IsPending() && params.State.IsApproved()
+		isAnchoredRentARoot := isRentARoot && req.GetState().IsApproved()
+		var rentARootApprovalTime time.Time
+		if isAnchoredRentARoot {
+			if !params.State.IsApproved() && !params.State.IsDenied() {
+				return nil, trace.BadParameter("cannot change approved root access request %q to state %q", params.RequestID, params.State)
+			}
+			if params.State.IsApproved() && params.AssumeStartTime != nil &&
+				(req.GetAssumeStartTime() == nil || !params.AssumeStartTime.Equal(*req.GetAssumeStartTime())) {
+				return nil, trace.BadParameter("cannot change approved root access request %q assume start time", params.RequestID)
+			}
+		}
+		if isRentARoot && req.GetState().IsPending() && (params.State.IsApproved() || params.State.IsDenied()) {
+			now := s.Clock().Now().UTC()
+			if !now.Before(req.Expiry()) {
+				return nil, trace.BadParameter("cannot resolve expired root access request %q", params.RequestID)
+			}
+			if isInitialRentARootApproval {
+				rentARootApprovalTime = now
+			}
+		}
 		if err := req.SetState(params.State); err != nil {
 			return nil, trace.Wrap(err)
 		}
@@ -122,23 +155,28 @@ func (s *DynamicAccessService) SetAccessRequestState(ctx context.Context, params
 			req.SetRoles(params.Roles)
 		}
 
-		if params.AssumeStartTime != nil {
+		if params.AssumeStartTime != nil && !isInitialRentARootApproval && !isAnchoredRentARoot {
 			if err := types.ValidateAssumeStartTime(*params.AssumeStartTime, req.GetAccessExpiry(), req.GetCreationTime()); err != nil {
 				return nil, trace.Wrap(err)
 			}
 			req.SetAssumeStartTime(*params.AssumeStartTime)
 		}
 
-		// approved requests should have a resource expiry which matches
-		// the underlying access expiry.
-		if params.State.IsApproved() {
+		if isInitialRentARootApproval {
+			expiry := rentARootApprovalTime.Add(teleport.RentARootAccessDuration)
+			req.SetAssumeStartTime(rentARootApprovalTime)
+			req.SetAccessExpiry(expiry)
+			req.SetExpiry(expiry)
+		} else if params.State.IsApproved() {
+			// approved requests should have a resource expiry which matches
+			// the underlying access expiry.
 			req.SetExpiry(req.GetAccessExpiry())
 		}
 		newItem, err := itemFromAccessRequest(req)
 		if err != nil {
 			return nil, trace.Wrap(err)
 		}
-		if _, err := s.ConditionalUpdate(ctx, newItem); err != nil {
+		if err := s.updateRentARootDenial(ctx, req, *item, newItem, isRentARoot && params.State.IsDenied()); err != nil {
 			if trace.IsCompareFailed(err) {
 				select {
 				case <-retry.After():
@@ -153,6 +191,110 @@ func (s *DynamicAccessService) SetAccessRequestState(ctx context.Context, params
 		return req, nil
 	}
 	return nil, trace.CompareFailed("too many concurrent writes to access request %s, try again later", params.RequestID)
+}
+
+// createRentARootAccessRequest atomically creates the request and its private
+// tuple claim. The claim is an internal backend item rather than a resource so
+// it cannot be observed or modified through the public API.
+func (s *DynamicAccessService) createRentARootAccessRequest(ctx context.Context, req types.AccessRequest, requestItem backend.Item, claimKey backend.Key, claimExpiry time.Time) error {
+	claimItem := backend.Item{
+		Key:     claimKey,
+		Value:   []byte(req.GetName()),
+		Expires: claimExpiry,
+	}
+
+	for range maxCmpAttempts {
+		existingClaim, err := s.Get(ctx, claimKey)
+		var claimCondition backend.Condition
+		switch {
+		case trace.IsNotFound(err):
+			claimCondition = backend.NotExists()
+		case err != nil:
+			return trace.Wrap(err)
+		default:
+			active, err := s.rentARootClaimIsActive(ctx, *existingClaim, req)
+			if err != nil {
+				return trace.Wrap(err)
+			}
+			if active {
+				return trace.AlreadyExists("active root access request already exists")
+			}
+			claimCondition = backend.Revision(existingClaim.Revision)
+		}
+
+		_, err = s.AtomicWrite(ctx, []backend.ConditionalAction{
+			{
+				Key:       requestItem.Key,
+				Condition: backend.NotExists(),
+				Action:    backend.Put(requestItem),
+			},
+			{
+				Key:       claimKey,
+				Condition: claimCondition,
+				Action:    backend.Put(claimItem),
+			},
+		})
+		if err == nil {
+			return nil
+		}
+		if !errors.Is(err, backend.ErrConditionFailed) {
+			return trace.Wrap(err)
+		}
+	}
+	return trace.CompareFailed("too many concurrent root access requests for the same node")
+}
+
+func (s *DynamicAccessService) rentARootClaimIsActive(ctx context.Context, claim backend.Item, candidate types.AccessRequest) (bool, error) {
+	req, err := s.getAccessRequest(ctx, string(claim.Value))
+	if trace.IsNotFound(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, trace.Wrap(err)
+	}
+	claimKey, _, ok := rentARootClaim(req)
+	if !ok || claimKey.String() != rentARootClaimKey(candidate).String() {
+		return false, nil
+	}
+	now := s.Clock().Now().UTC()
+	return now.Before(req.Expiry()) && (req.GetState().IsPending() || req.GetState().IsApproved()), nil
+}
+
+// updateRentARootDenial preserves denial-wins behavior while atomically
+// releasing the active tuple claim for a request that is now denied.
+func (s *DynamicAccessService) updateRentARootDenial(ctx context.Context, req types.AccessRequest, oldItem, newItem backend.Item, denyRentARoot bool) error {
+	if !denyRentARoot {
+		_, err := s.ConditionalUpdate(ctx, newItem)
+		return trace.Wrap(err)
+	}
+
+	claimKey, _, ok := rentARootClaim(req)
+	if !ok {
+		_, err := s.ConditionalUpdate(ctx, newItem)
+		return trace.Wrap(err)
+	}
+	claim, err := s.Get(ctx, claimKey)
+	if trace.IsNotFound(err) || (err == nil && string(claim.Value) != req.GetName()) {
+		_, err := s.ConditionalUpdate(ctx, newItem)
+		return trace.Wrap(err)
+	}
+	if err != nil {
+		return trace.Wrap(err)
+	}
+
+	_, err = s.AtomicWrite(ctx, []backend.ConditionalAction{
+		{
+			Key:       oldItem.Key,
+			Condition: backend.Revision(oldItem.Revision),
+			Action:    backend.Put(newItem),
+		},
+		{
+			Key:       claimKey,
+			Condition: backend.Revision(claim.Revision),
+			Action:    backend.Delete(),
+		},
+	})
+	return trace.Wrap(err)
 }
 
 // ApplyAccessReview applies a review to a request and returns the post-application state.
@@ -511,6 +653,47 @@ func AccessRequestAllowedPromotionKey(name string) backend.Key {
 const (
 	accessRequestsPrefix         = "access_requests"
 	accessRequestPromotionPrefix = "access_request_promotions"
+	rentARootClaimPrefix         = "rent_a_root_claims"
 	maxCmpAttempts               = 7
 	retryPeriod                  = 2048 * time.Millisecond
 )
+
+// rentARootClaim returns the private backend key and the longest possible
+// active window for an exact root-access request. Key components are hashed so
+// user and node names cannot alter the backend key layout.
+func rentARootClaim(req types.AccessRequest) (backend.Key, time.Time, bool) {
+	if !isRentARootAccessRequest(req) {
+		return backend.Key{}, time.Time{}, false
+	}
+	resources := req.GetAllRequestedResourceIDs()
+	if len(resources) != 1 || resources[0].GetConstraints() != nil {
+		return backend.Key{}, time.Time{}, false
+	}
+	resource := resources[0].GetResourceID()
+	if resource.ClusterName == "" || resource.Kind != types.KindNode || resource.Name == "" || resource.SubResourceName != "" {
+		return backend.Key{}, time.Time{}, false
+	}
+	return rentARootClaimKeyFor(req.GetUser(), resource.ClusterName, resource.Name),
+		req.GetCreationTime().UTC().Add(teleport.RentARootPendingDuration + teleport.RentARootAccessDuration), true
+}
+
+func isRentARootAccessRequest(req types.AccessRequest) bool {
+	return modules.GetModules().BuildType() == modules.BuildOSS &&
+		teleport.IsRentARootAccessRequest(req.GetRoles(), req.GetSystemAnnotations())
+}
+
+func rentARootClaimKey(req types.AccessRequest) backend.Key {
+	resource := req.GetAllRequestedResourceIDs()[0].GetResourceID()
+	return rentARootClaimKeyFor(req.GetUser(), resource.ClusterName, resource.Name)
+}
+
+func rentARootClaimKeyFor(user, clusterName, nodeName string) backend.Key {
+	hash := sha256.New()
+	for _, value := range []string{user, clusterName, nodeName} {
+		var length [4]byte
+		binary.BigEndian.PutUint32(length[:], uint32(len(value)))
+		_, _ = hash.Write(length[:])
+		_, _ = hash.Write([]byte(value))
+	}
+	return backend.NewKey(rentARootClaimPrefix, hex.EncodeToString(hash.Sum(nil)), paramsPrefix)
+}

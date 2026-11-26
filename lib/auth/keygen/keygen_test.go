@@ -156,6 +156,22 @@ func TestGenerateUserCert(t *testing.T) {
 
 	checkCertExpiry(t, cert, suite.Clock, -1*time.Minute, time.Hour)
 
+	t.Run("absolute expiry cannot extend TTL", func(t *testing.T) {
+		cert, err := suite.A.GenerateUserCert(sshca.UserCertificateRequest{
+			CASigner:          caSigner,
+			PublicUserKey:     pub,
+			TTL:               10 * time.Minute,
+			NotAfter:          suite.Clock.Now().UTC().Add(time.Hour),
+			CertificateFormat: constants.CertificateFormatStandard,
+			Identity: sshca.Identity{
+				Username:   "user",
+				Principals: []string{"root"},
+			},
+		})
+		require.NoError(t, err)
+		checkCertExpiry(t, cert, suite.Clock, -time.Minute, 10*time.Minute)
+	})
+
 	cert, err = suite.A.GenerateUserCert(sshca.UserCertificateRequest{
 		CASigner:          caSigner,
 		PublicUserKey:     pub,

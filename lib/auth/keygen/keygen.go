@@ -155,7 +155,20 @@ func (k *Keygen) GenerateUserCertWithoutValidation(req sshca.UserCertificateRequ
 
 	// calculate ValidBefore based on the outer request TTL
 	ident.ValidBefore = uint64(ssh.CertTimeInfinity)
-	if req.TTL != 0 {
+	if !req.NotAfter.IsZero() {
+		now := k.now().UTC()
+		notAfter := req.NotAfter
+		if ttlNotAfter := now.Add(req.TTL); req.TTL != 0 && ttlNotAfter.Before(notAfter) {
+			notAfter = ttlNotAfter
+		}
+		if !notAfter.After(now) {
+			return nil, trace.AccessDenied("certificate expiry has passed")
+		}
+		ident.ValidBefore = uint64(notAfter.Unix())
+		// Use the same timestamp for both bounds to avoid issuing a
+		// certificate after an absolute expiry between clock reads.
+		ident.ValidAfter = uint64(now.Add(-1 * time.Minute).Unix())
+	} else if req.TTL != 0 {
 		b := k.now().UTC().Add(req.TTL)
 		ident.ValidBefore = uint64(b.Unix())
 		slog.DebugContext(
@@ -167,8 +180,10 @@ func (k *Keygen) GenerateUserCertWithoutValidation(req sshca.UserCertificateRequ
 		)
 	}
 
-	// set ValidAfter to be 1 minute in the past
-	ident.ValidAfter = uint64(k.now().UTC().Add(-1 * time.Minute).Unix())
+	if req.NotAfter.IsZero() {
+		// set ValidAfter to be 1 minute in the past
+		ident.ValidAfter = uint64(k.now().UTC().Add(-1 * time.Minute).Unix())
+	}
 
 	// if the provided identity is attempting to perform IP pinning, make sure modules are enforced
 	if ident.PinnedIP != "" && k.buildType != modules.BuildEnterprise {

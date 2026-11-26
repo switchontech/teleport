@@ -19,14 +19,18 @@
 package ui
 
 import (
+	"encoding/json"
 	"testing"
+	"time"
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/stretchr/testify/require"
 
+	"github.com/gravitational/teleport"
 	"github.com/gravitational/teleport/api/client/proto"
 	apidefaults "github.com/gravitational/teleport/api/defaults"
 	"github.com/gravitational/teleport/api/types"
+	"github.com/gravitational/teleport/lib/services"
 )
 
 func TestNewUserContext(t *testing.T) {
@@ -87,6 +91,79 @@ func TestNewUserContext(t *testing.T) {
 	userContext, err = NewUserContext(userCreatedExternally, roleSet, proto.Features{}, true, false)
 	require.NoError(t, err)
 	require.Equal(t, authSSO, userContext.AuthType)
+}
+
+func TestCanRequestRootAccess(t *testing.T) {
+	t.Parallel()
+
+	configuredRole := func() types.Role {
+		role := &types.RoleV6{}
+		role.SetAccessRequestConditions(types.Allow, types.AccessRequestConditions{
+			SearchAsRoles: []string{teleport.RentARootAccessRequestRole},
+			MaxDuration:   types.Duration(time.Hour),
+			Reason:        &types.AccessRequestConditionsReason{Mode: types.RequestReasonModeRequired},
+			Annotations: map[string][]string{
+				teleport.RentARootAccessWorkflowAnnotationKey: {teleport.RentARootAccessWorkflowAnnotationValue},
+			},
+		})
+		return role
+	}
+
+	for _, tt := range []struct {
+		name  string
+		roles services.RoleSet
+		want  bool
+	}{
+		{name: "exact configuration", roles: services.NewRoleSet(configuredRole()), want: true},
+		{name: "no request configuration", roles: services.NewRoleSet(&types.RoleV6{}), want: false},
+		{name: "permanent root alone", roles: services.NewRoleSet(&types.RoleV6{Metadata: types.Metadata{Name: teleport.RentARootAccessRequestRole}}), want: false},
+		{
+			name: "malformed marker",
+			roles: services.NewRoleSet(func() types.Role {
+				role := configuredRole().(*types.RoleV6)
+				conditions := role.GetAccessRequestConditions(types.Allow)
+				conditions.Annotations[teleport.RentARootAccessWorkflowAnnotationKey] = []string{"wrong"}
+				role.SetAccessRequestConditions(types.Allow, conditions)
+				return role
+			}()),
+			want: false,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			require.Equal(t, tt.want, CanRequestRootAccess(tt.roles))
+		})
+	}
+}
+
+func TestCanUseRootWithoutRequest(t *testing.T) {
+	t.Parallel()
+
+	permanentRoot := &types.RoleV6{Metadata: types.Metadata{Name: "super-admin"}}
+	permanentRoot.SetLogins(types.Allow, []string{"root"})
+	temporaryRoot := &types.RoleV6{Metadata: types.Metadata{Name: teleport.RentARootAccessRequestRole}}
+	temporaryRoot.SetLogins(types.Allow, []string{"root"})
+
+	require.True(t, CanUseRootWithoutRequest(services.NewRoleSet(permanentRoot)))
+	require.False(t, CanUseRootWithoutRequest(services.NewRoleSet(temporaryRoot)))
+	require.False(t, CanUseRootWithoutRequest(services.NewRoleSet(&types.RoleV6{})))
+}
+
+func TestUserContextRootAccessCapabilityIsOptionalOutsideOSS(t *testing.T) {
+	t.Parallel()
+
+	encoded, err := json.Marshal(UserContext{})
+	require.NoError(t, err)
+	require.NotContains(t, string(encoded), "canRequestRootAccess")
+
+	canRequest := false
+	canUseRoot := true
+	encoded, err = json.Marshal(UserContext{
+		CanRequestRootAccess:     &canRequest,
+		CanUseRootWithoutRequest: &canUseRoot,
+	})
+	require.NoError(t, err)
+	require.Contains(t, string(encoded), `"canRequestRootAccess":false`)
+	require.Contains(t, string(encoded), `"canUseRootWithoutRequest":true`)
 }
 
 func TestNewUserContextCloud(t *testing.T) {

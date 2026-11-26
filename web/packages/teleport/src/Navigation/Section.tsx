@@ -455,17 +455,32 @@ export function getSubsectionStyles(theme: Theme, active: boolean) {
   `;
 }
 
+const repositorySourceURL = 'https://github.com/switchontech/teleport';
+const injectedSourceOfferURL = '__TELEPORT_SOURCE_OFFER_URL__';
+
+export function resolveSourceOfferURL(sourceOfferURL: string) {
+  return sourceOfferURL.startsWith('https://')
+    ? sourceOfferURL
+    : repositorySourceURL;
+}
+
+const sourceURL = resolveSourceOfferURL(injectedSourceOfferURL);
+
 function AGPLFooter() {
   const theme = useTheme();
   return (
     <LicenseFooter
       title="AGPL Edition"
       subText="Unofficial Version"
+      sourceURL={sourceURL}
       infoContent={
         <>
           {/* This is an independently compiled AGPL-3.0 version of Teleport. You */}
           {/* can find the official release on{' '} */}
           This is an independently compiled AGPL-3.0 version of Teleport.
+          <br />
+          The source link below includes this fork's deployment scripts. The
+          deployed image records its immutable source revision.
           <br />
           Visit{' '}
           <Text
@@ -509,10 +524,12 @@ function CommunityFooter() {
 function LicenseFooter({
   title,
   subText,
+  sourceURL,
   infoContent,
 }: {
   title: string;
   subText: string;
+  sourceURL?: string;
   infoContent: JSX.Element;
 }) {
   return (
@@ -524,6 +541,16 @@ function LicenseFooter({
         </IconTooltip>
       </Flex>
       <SubText>{subText}</SubText>
+      {sourceURL && (
+        <SubText
+          as="a"
+          href={sourceURL}
+          target="_blank"
+          color="interactive.solid.accent.default"
+        >
+          Source code
+        </SubText>
+      )}
     </StyledFooterBox>
   );
 }

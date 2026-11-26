@@ -18,7 +18,7 @@
 
 import React, { useState, type JSX } from 'react';
 
-import { ButtonBorder, ButtonWithMenu, MenuItem } from 'design';
+import { ButtonBorder, ButtonWithMenu, Flex, MenuItem } from 'design';
 import { AwsLaunchButton } from 'shared/components/AwsLaunchButton';
 import {
   LoginItem,
@@ -38,6 +38,7 @@ import { ResourceKind } from 'teleport/Discover/Shared';
 import { ConnectDialog as GitServerConnectDialog } from 'teleport/GitServers';
 import KubeConnectDialog from 'teleport/Kubes/ConnectDialog';
 import { openNewTab } from 'teleport/lib/util';
+import { RequestRootDialog } from 'teleport/RentARoot/RequestRootDialog';
 import { useSamlAppAction } from 'teleport/SamlApplications/useSamlAppActions';
 import { UnifiedResource } from 'teleport/services/agents';
 import { App, SamlAppLaunchUrl } from 'teleport/services/apps';
@@ -49,6 +50,7 @@ import { Node, sortNodeLogins } from 'teleport/services/nodes';
 import { SamlServiceProviderPreset } from 'teleport/services/samlidp/types';
 import { DiscoverEventResource } from 'teleport/services/userEvent';
 import { DiscoverGuideId } from 'teleport/services/userPreferences/discoverPreference';
+import websession from 'teleport/services/websession';
 import useStickyClusterId from 'teleport/useStickyClusterId';
 import useTeleport from 'teleport/useTeleport';
 
@@ -76,7 +78,9 @@ export const ResourceActionButton = ({ resource }: Props) => {
 };
 
 const NodeConnect = ({ node }: { node: Node }) => {
+  const ctx = useTeleport();
   const { clusterId } = useStickyClusterId();
+  const [rootDialogOpen, setRootDialogOpen] = useState(false);
   const startSshSession = (login: string, serverId: string) => {
     const url = cfg.getSshConnectRoute({
       clusterId,
@@ -88,7 +92,10 @@ const NodeConnect = ({ node }: { node: Node }) => {
   };
 
   function handleOnOpen() {
-    return makeNodeOptions(clusterId, node);
+    const hideTemporaryRoot =
+      Boolean(activeRequestId) &&
+      !ctx.storeUser.state?.canUseRootWithoutRequest;
+    return makeNodeOptions(clusterId, node, hideTemporaryRoot);
   }
 
   const handleOnSelect = (e: React.SyntheticEvent, login: string) => {
@@ -96,23 +103,70 @@ const NodeConnect = ({ node }: { node: Node }) => {
     return startSshSession(login, node.id);
   };
 
+  async function refreshUserContext() {
+    const user = await ctx.userService.refreshUserContext();
+    ctx.storeUser.setState(user);
+    return user.accessRequestId;
+  }
+
+  async function activateRootAccess(requestId: string) {
+    await websession.renewSession({ requestId });
+    return refreshUserContext();
+  }
+
+  async function endRootAccess() {
+    await websession.renewSession({ switchback: true });
+    return refreshUserContext();
+  }
+
+  const activeRequestId = ctx.storeUser.getAccessRequestId();
+  const canRequestRootAccess = Boolean(
+    ctx.storeUser.state?.canRequestRootAccess
+  );
+  const showRootAccess =
+    !node.requiresRequest && (canRequestRootAccess || activeRequestId);
+
   return (
-    <MenuLogin
-      width="123px"
-      inputType={MenuInputType.FILTER}
-      textTransform={'none'}
-      alignButtonWidthToMenu
-      getLoginItems={handleOnOpen}
-      onSelect={handleOnSelect}
-      transformOrigin={{
-        vertical: 'top',
-        horizontal: 'right',
-      }}
-      anchorOrigin={{
-        vertical: 'bottom',
-        horizontal: 'right',
-      }}
-    />
+    <>
+      <Flex gap={2} alignItems="center">
+        <MenuLogin
+          width="123px"
+          inputType={MenuInputType.FILTER}
+          textTransform={'none'}
+          alignButtonWidthToMenu
+          getLoginItems={handleOnOpen}
+          onSelect={handleOnSelect}
+          transformOrigin={{
+            vertical: 'top',
+            horizontal: 'right',
+          }}
+          anchorOrigin={{
+            vertical: 'bottom',
+            horizontal: 'right',
+          }}
+        />
+        {showRootAccess ? (
+          <ButtonBorder
+            size="small"
+            textTransform="none"
+            onClick={() => setRootDialogOpen(true)}
+          >
+            {activeRequestId ? 'Root access' : 'Request root access'}
+          </ButtonBorder>
+        ) : null}
+      </Flex>
+      {rootDialogOpen && (
+        <RequestRootDialog
+          clusterId={clusterId}
+          node={node}
+          activeRequestId={activeRequestId}
+          onActivate={activateRootAccess}
+          onEndRootAccess={endRootAccess}
+          onOpenRootSsh={() => startSshSession('root', node.id)}
+          onClose={() => setRootDialogOpen(false)}
+        />
+      )}
+    </>
   );
 };
 
@@ -439,8 +493,14 @@ function MCPAppConnect({ app }: { app: App }) {
   );
 }
 
-const makeNodeOptions = (clusterId: string, node: Node | undefined) => {
-  const nodeLogins = node?.sshLogins || [];
+const makeNodeOptions = (
+  clusterId: string,
+  node: Node | undefined,
+  hideRoot: boolean
+) => {
+  const nodeLogins = (node?.sshLogins || []).filter(
+    login => !hideRoot || login !== 'root'
+  );
   const logins = sortNodeLogins(nodeLogins);
 
   return logins.map(login => {

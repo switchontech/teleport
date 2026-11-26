@@ -75,6 +75,19 @@ const (
 	CannotRequestRole = "can not request role"
 )
 
+// IsRentARootAccessRequestConditions reports whether request conditions are
+// exactly the narrow OSS root-access workflow configuration.
+func IsRentARootAccessRequestConditions(conditions types.AccessRequestConditions) bool {
+	return teleport.IsRentARootAccessRequest(conditions.SearchAsRoles, conditions.Annotations) &&
+		len(conditions.Roles) == 0 &&
+		len(conditions.ClaimsToRoles) == 0 &&
+		len(conditions.Thresholds) == 0 &&
+		len(conditions.SuggestedReviewers) == 0 &&
+		len(conditions.KubernetesResources) == 0 &&
+		conditions.MaxDuration.Duration() == teleport.RentARootAccessDuration &&
+		conditions.Reason != nil && conditions.Reason.Mode.Required()
+}
+
 // ValidateAccessRequest validates the AccessRequest and sets default values
 func ValidateAccessRequest(ar types.AccessRequest) error {
 	if err := CheckAndSetDefaults(ar); err != nil {

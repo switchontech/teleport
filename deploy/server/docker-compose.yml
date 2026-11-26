@@ -3,6 +3,9 @@ services:
     build:
       context: ../..                       # repo root (teleport/) — see Dockerfile comment
       dockerfile: deploy/server/Dockerfile
+      args:
+        SOURCE_REVISION: "${SOURCE_REVISION:-}"
+    image: teleport_deployment:latest
     container_name: teleport_deployment
     restart: unless-stopped                 # crash + reboot recovery — no systemd unit needed
     env_file: .env

@@ -65,6 +65,33 @@ const (
 )
 
 const (
+	// RentARootAccessRequestRole is the internal role used by the root access workflow.
+	RentARootAccessRequestRole = "rent-a-root"
+	// RentARootAccessWorkflowAnnotationKey identifies the root access workflow.
+	RentARootAccessWorkflowAnnotationKey = "switchon.io/access-workflow"
+	// RentARootAccessWorkflowAnnotationValue identifies the root access workflow.
+	RentARootAccessWorkflowAnnotationValue = "rent-a-root"
+	// RentARootPendingDuration is how long a root access request can await review.
+	RentARootPendingDuration = time.Hour
+	// RentARootAccessDuration is how long approved root access remains valid.
+	RentARootAccessDuration = time.Hour
+)
+
+// RentARootPendingExpiry returns the expiry for a root access request awaiting review.
+func RentARootPendingExpiry(created time.Time) time.Time {
+	return created.UTC().Add(RentARootPendingDuration)
+}
+
+// IsRentARootAccessRequest reports whether a server-validated request has the exact root
+// access workflow shape.
+func IsRentARootAccessRequest(roles []string, systemAnnotations map[string][]string) bool {
+	return len(roles) == 1 && roles[0] == RentARootAccessRequestRole &&
+		len(systemAnnotations) == 1 &&
+		len(systemAnnotations[RentARootAccessWorkflowAnnotationKey]) == 1 &&
+		systemAnnotations[RentARootAccessWorkflowAnnotationKey][0] == RentARootAccessWorkflowAnnotationValue
+}
+
+const (
 	// ComponentKey is a field that represents a component - e.g. service or
 	// function
 	ComponentKey = "trace.component"

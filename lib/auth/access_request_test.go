@@ -64,8 +64,13 @@ type accessRequestTestPack struct {
 }
 
 func newAccessRequestTestPack(ctx context.Context, t *testing.T) *accessRequestTestPack {
+	return newAccessRequestTestPackWithClock(ctx, t, nil)
+}
+
+func newAccessRequestTestPackWithClock(ctx context.Context, t *testing.T, clock clockwork.Clock) *accessRequestTestPack {
 	testAuthServer, err := authtest.NewAuthServer(authtest.AuthServerConfig{
-		Dir: t.TempDir(),
+		Dir:   t.TempDir(),
+		Clock: clock,
 	})
 	require.NoError(t, err, "%s", trace.DebugReport(err))
 	t.Cleanup(func() { require.NoError(t, testAuthServer.Close()) })
@@ -1027,6 +1032,377 @@ func testSingleAccessRequests(t *testing.T, testPack *accessRequestTestPack) {
 			require.ErrorIs(t, err, trace.AccessDenied("access request %q has been denied", req.GetName()))
 		})
 	}
+}
+
+type rentARootAdvancingClock struct {
+	*clockwork.FakeClock
+	step time.Duration
+}
+
+func (c *rentARootAdvancingClock) Now() time.Time {
+	now := c.FakeClock.Now()
+	c.FakeClock.Advance(c.step)
+	return now
+}
+
+func TestRentARootPendingExpiryUsesCreationTime(t *testing.T) {
+	modulestest.SetTestModules(t, modulestest.Modules{TestBuildType: modules.BuildOSS})
+	ctx := t.Context()
+	clock := &rentARootAdvancingClock{
+		FakeClock: clockwork.NewFakeClockAt(time.Date(2026, time.November, 25, 12, 0, 0, 0, time.UTC)),
+		step:      time.Millisecond,
+	}
+	testPack := newAccessRequestTestPackWithClock(ctx, t, clock)
+	requester, resource := configureRentARootCertificateTest(t, ctx, testPack)
+	defer requester.Close()
+
+	request, err := services.NewAccessRequestWithResources("requester", nil, []types.ResourceAccessID{resource})
+	require.NoError(t, err)
+	created, err := requester.CreateAccessRequestV2(ctx, request)
+	require.NoError(t, err)
+	require.True(t, teleport.IsRentARootAccessRequest(created.GetRoles(), created.GetSystemAnnotations()))
+	require.Equal(t, teleport.RentARootPendingExpiry(created.GetCreationTime()), created.GetAccessExpiry())
+	require.Equal(t, created.GetAccessExpiry(), created.Expiry())
+
+	stored, err := testPack.tlsServer.Auth().GetAccessRequests(ctx, types.AccessRequestFilter{ID: created.GetName()})
+	require.NoError(t, err)
+	require.Len(t, stored, 1)
+	require.Equal(t, teleport.RentARootPendingExpiry(stored[0].GetCreationTime()), stored[0].GetAccessExpiry())
+	require.Equal(t, stored[0].GetAccessExpiry(), stored[0].Expiry())
+}
+
+func TestRentARootCreationRequiresBaseNodeAccess(t *testing.T) {
+	modulestest.SetTestModules(t, modulestest.Modules{TestBuildType: modules.BuildOSS})
+	ctx := t.Context()
+	testPack := newAccessRequestTestPack(ctx, t)
+	requester, resource := configureRentARootCertificateTest(t, ctx, testPack)
+	defer requester.Close()
+
+	rootRole, err := types.NewRole(teleport.RentARootAccessRequestRole, types.RoleSpecV6{
+		Allow: types.RoleConditions{
+			Logins:     []string{"root"},
+			NodeLabels: types.Labels{types.Wildcard: {types.Wildcard}},
+		},
+		Options: types.RoleOptions{MaxSessionTTL: types.Duration(teleport.RentARootAccessDuration)},
+	})
+	require.NoError(t, err)
+	_, err = testPack.tlsServer.Auth().UpsertRole(ctx, rootRole)
+	require.NoError(t, err)
+
+	deniedNode, err := types.NewServerWithLabels("not-base-accessible", types.KindNode, types.ServerSpecV2{}, map[string]string{"env": "dev"})
+	require.NoError(t, err)
+	_, err = testPack.tlsServer.Auth().UpsertNode(ctx, deniedNode)
+	require.NoError(t, err)
+	deniedResource := resource
+	deniedResource.Id.Name = deniedNode.GetName()
+
+	for _, state := range []types.RequestState{types.RequestState_APPROVED, types.RequestState_DENIED} {
+		t.Run(state.String(), func(t *testing.T) {
+			request, err := services.NewAccessRequestWithResources("requester", nil, []types.ResourceAccessID{resource})
+			require.NoError(t, err)
+			require.NoError(t, request.SetState(state))
+			_, err = testPack.tlsServer.Auth().CreateAccessRequestV2(ctx, request, authtest.TestUser("requester").I.GetIdentity())
+			require.ErrorIs(t, err, trace.AccessDenied("root access request is not available"))
+			stored, err := testPack.tlsServer.Auth().GetAccessRequests(ctx, types.AccessRequestFilter{User: "requester"})
+			require.NoError(t, err)
+			require.Empty(t, stored)
+		})
+	}
+
+	allowedRequest, err := services.NewAccessRequestWithResources("requester", nil, []types.ResourceAccessID{resource})
+	require.NoError(t, err)
+	created, err := requester.CreateAccessRequestV2(ctx, allowedRequest)
+	require.NoError(t, err)
+	require.True(t, teleport.IsRentARootAccessRequest(created.GetRoles(), created.GetSystemAnnotations()))
+
+	request, err := services.NewAccessRequestWithResources("requester", nil, []types.ResourceAccessID{deniedResource})
+	require.NoError(t, err)
+	_, err = requester.CreateAccessRequestV2(ctx, request)
+	require.ErrorIs(t, err, trace.AccessDenied("node is not available"))
+	stored, err := testPack.tlsServer.Auth().GetAccessRequests(ctx, types.AccessRequestFilter{User: "requester"})
+	require.NoError(t, err)
+	require.Len(t, stored, 1)
+
+	baseAccessRole, err := types.NewRole("rent-requester", types.RoleSpecV6{
+		Allow: types.RoleConditions{
+			NodeLabels: types.Labels{"env": {"dev"}},
+			Request: &types.AccessRequestConditions{
+				SearchAsRoles: []string{teleport.RentARootAccessRequestRole},
+				Annotations: map[string][]string{
+					teleport.RentARootAccessWorkflowAnnotationKey: {teleport.RentARootAccessWorkflowAnnotationValue},
+				},
+			},
+		},
+	})
+	require.NoError(t, err)
+	_, err = testPack.tlsServer.Auth().UpsertRole(ctx, baseAccessRole)
+	require.NoError(t, err)
+
+	request, err = services.NewAccessRequestWithResources("requester", nil, []types.ResourceAccessID{deniedResource})
+	require.NoError(t, err)
+	created, err = requester.CreateAccessRequestV2(ctx, request)
+	require.NoError(t, err)
+	require.True(t, teleport.IsRentARootAccessRequest(created.GetRoles(), created.GetSystemAnnotations()))
+}
+
+func TestRentARootResourceAccessCertificates(t *testing.T) {
+	for _, tt := range []struct {
+		name      string
+		buildType string
+		clock     clockwork.Clock
+	}{
+		{name: modules.BuildOSS, buildType: modules.BuildOSS},
+		{name: "oss_clock_advances", buildType: modules.BuildOSS, clock: &rentARootAdvancingClock{FakeClock: clockwork.NewFakeClockAt(time.Now().UTC()), step: time.Millisecond}},
+		{name: modules.BuildCommunity, buildType: modules.BuildCommunity},
+		{name: "unknown_non_enterprise", buildType: "not-an-enterprise-build"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			modulestest.SetTestModules(t, modulestest.Modules{TestBuildType: tt.buildType})
+			ctx := t.Context()
+			testPack := newAccessRequestTestPackWithClock(ctx, t, tt.clock)
+
+			requester, resourceID := configureRentARootCertificateTest(t, ctx, testPack)
+			defer requester.Close()
+
+			newRequestForUser := func(t *testing.T, user string, roles []string, resources []types.ResourceAccessID, annotations map[string][]string, state types.RequestState, accessExpiry time.Time) types.AccessRequest {
+				t.Helper()
+				request, err := services.NewAccessRequestWithResources(user, roles, resources)
+				require.NoError(t, err)
+				request.SetCreationTime(testPack.tlsServer.Clock().Now().UTC().Add(-time.Minute))
+				require.NoError(t, request.SetState(state))
+				request.SetSystemAnnotations(annotations)
+				request.SetAssumeStartTime(testPack.tlsServer.Clock().Now().UTC())
+				request.SetAccessExpiry(accessExpiry)
+				request.SetExpiry(accessExpiry)
+				require.NoError(t, testPack.tlsServer.Auth().UpsertAccessRequest(ctx, request))
+				return request
+			}
+			newRequest := func(t *testing.T, roles []string, resources []types.ResourceAccessID, annotations map[string][]string, state types.RequestState, accessExpiry time.Time) types.AccessRequest {
+				return newRequestForUser(t, "requester", roles, resources, annotations, state, accessExpiry)
+			}
+			issueAt := func(expires time.Time, requestIDs ...string) (*proto.Certs, error) {
+				return requester.GenerateUserCerts(ctx, proto.UserCertsRequest{
+					SSHPublicKey:   testPack.sshPubKey,
+					TLSPublicKey:   testPack.tlsPubKey,
+					Username:       "requester",
+					Expires:        expires,
+					AccessRequests: requestIDs,
+				})
+			}
+			issue := func(requestIDs ...string) (*proto.Certs, error) {
+				return issueAt(testPack.tlsServer.Clock().Now().UTC().Add(2*time.Hour), requestIDs...)
+			}
+
+			validRequest, err := services.NewAccessRequestWithResources("requester", nil, []types.ResourceAccessID{resourceID})
+			require.NoError(t, err)
+			validRequest, err = requester.CreateAccessRequestV2(ctx, validRequest)
+			require.NoError(t, err)
+			require.True(t, teleport.IsRentARootAccessRequest(validRequest.GetRoles(), validRequest.GetSystemAnnotations()))
+			require.NoError(t, testPack.tlsServer.Auth().SetAccessRequestState(ctx, types.AccessRequestUpdate{
+				RequestID: validRequest.GetName(),
+				State:     types.RequestState_APPROVED,
+			}))
+			requests, err := testPack.tlsServer.Auth().GetAccessRequests(ctx, types.AccessRequestFilter{User: "requester", ID: validRequest.GetName()})
+			require.NoError(t, err)
+			require.Len(t, requests, 1)
+			validRequest = requests[0]
+
+			certs, err := issue(validRequest.GetName())
+			if tt.buildType != modules.BuildOSS {
+				require.ErrorContains(t, err, auth.ErrRequiresEnterprise.Error())
+				return
+			}
+			require.NoError(t, err)
+			tlsCert, err := tlsca.ParseCertificatePEM(certs.TLS)
+			require.NoError(t, err)
+			require.False(t, tlsCert.NotAfter.After(validRequest.GetAccessExpiry()))
+			tlsIdentity, err := tlsca.FromSubject(tlsCert.Subject, tlsCert.NotAfter)
+			require.NoError(t, err)
+			require.ElementsMatch(t, []string{"rent-requester", teleport.RentARootAccessRequestRole}, tlsIdentity.Groups)
+			require.Contains(t, tlsIdentity.Principals, "root")
+			require.ElementsMatch(t, []string{validRequest.GetName()}, tlsIdentity.ActiveRequests)
+			require.Empty(t, tlsIdentity.AllowedResourceAccessIDs)
+			sshCert, err := sshutils.ParseCertificate(certs.SSH)
+			require.NoError(t, err)
+			require.False(t, time.Unix(int64(sshCert.ValidBefore), 0).After(validRequest.GetAccessExpiry()))
+			sshIdentity, err := sshca.DecodeIdentity(sshCert)
+			require.NoError(t, err)
+			require.ElementsMatch(t, []string{"rent-requester", teleport.RentARootAccessRequestRole}, sshIdentity.Roles)
+			require.Contains(t, sshIdentity.Principals, "root")
+			require.ElementsMatch(t, []string{validRequest.GetName()}, sshIdentity.ActiveRequests)
+			require.Equal(t, []types.ResourceAccessID{resourceID}, sshIdentity.AllowedResourceAccessIDs)
+
+			shortExpiry := testPack.tlsServer.Clock().Now().UTC().Add(10 * time.Minute)
+			shortCerts, err := issueAt(shortExpiry, validRequest.GetName())
+			require.NoError(t, err)
+			shortTLSCert, err := tlsca.ParseCertificatePEM(shortCerts.TLS)
+			require.NoError(t, err)
+			require.False(t, shortTLSCert.NotAfter.After(shortExpiry))
+			require.False(t, shortTLSCert.NotAfter.After(validRequest.GetAccessExpiry()))
+			shortSSHCert, err := sshutils.ParseCertificate(shortCerts.SSH)
+			require.NoError(t, err)
+			shortSSHExpiry := time.Unix(int64(shortSSHCert.ValidBefore), 0)
+			require.False(t, shortSSHExpiry.After(shortExpiry))
+			require.False(t, shortSSHExpiry.After(validRequest.GetAccessExpiry()))
+
+			elevatedCert, err := tls.X509KeyPair(certs.TLS, testPack.tlsPrivKey)
+			require.NoError(t, err)
+			elevatedClient, err := testPack.tlsServer.NewClientWithCert(elevatedCert)
+			require.NoError(t, err)
+			defer elevatedClient.Close()
+			secondVisibleNode, err := types.NewServerWithLabels("prod-2", types.KindNode, types.ServerSpecV2{}, map[string]string{"env": "prod"})
+			require.NoError(t, err)
+			_, err = testPack.tlsServer.Auth().UpsertNode(ctx, secondVisibleNode)
+			require.NoError(t, err)
+			nodes, err := elevatedClient.GetNodes(ctx, defaults.Namespace)
+			require.NoError(t, err)
+			require.Len(t, nodes, 3)
+			require.ElementsMatch(t, []string{"prod", "prod-2", "staging"}, []string{nodes[0].GetName(), nodes[1].GetName(), nodes[2].GetName()})
+			accessInfo := services.AccessInfoFromLocalSSHIdentity(sshIdentity)
+			checker, err := services.NewAccessChecker(accessInfo, testPack.clusterName, testPack.tlsServer.Auth())
+			require.NoError(t, err)
+			state, err := services.AccessStateFromSSHIdentity(ctx, sshIdentity, checker, testPack.tlsServer.Auth())
+			require.NoError(t, err)
+			targetNode, err := testPack.tlsServer.Auth().GetNode(ctx, defaults.Namespace, resourceID.GetResourceID().Name)
+			require.NoError(t, err)
+			require.NoError(t, checker.CheckAccess(targetNode, state, services.NewLoginMatcher("root")))
+			require.Error(t, checker.CheckAccess(secondVisibleNode, state, services.NewLoginMatcher("root")))
+
+			renewedCerts, err := elevatedClient.GenerateUserCerts(ctx, proto.UserCertsRequest{
+				SSHPublicKey: testPack.sshPubKey,
+				TLSPublicKey: testPack.tlsPubKey,
+				Username:     "requester",
+				Expires:      testPack.tlsServer.Clock().Now().UTC().Add(2 * time.Hour),
+			})
+			require.NoError(t, err)
+			renewedTLSCert, err := tlsca.ParseCertificatePEM(renewedCerts.TLS)
+			require.NoError(t, err)
+			renewedTLSIdentity, err := tlsca.FromSubject(renewedTLSCert.Subject, renewedTLSCert.NotAfter)
+			require.NoError(t, err)
+			require.Empty(t, renewedTLSIdentity.AllowedResourceAccessIDs)
+			renewedSSHCert, err := sshutils.ParseCertificate(renewedCerts.SSH)
+			require.NoError(t, err)
+			renewedSSHIdentity, err := sshca.DecodeIdentity(renewedSSHCert)
+			require.NoError(t, err)
+			require.Equal(t, []types.ResourceAccessID{resourceID}, renewedSSHIdentity.AllowedResourceAccessIDs)
+
+			now := testPack.tlsServer.Clock().Now().UTC()
+			marker := map[string][]string{teleport.RentARootAccessWorkflowAnnotationKey: {teleport.RentARootAccessWorkflowAnnotationValue}}
+			secondNode := types.ResourceAccessID{Id: types.ResourceID{ClusterName: testPack.clusterName, Kind: types.KindNode, Name: "staging"}}
+			nonNode := types.ResourceAccessID{Id: types.ResourceID{ClusterName: testPack.clusterName, Kind: types.KindAppServer, Name: "not-a-node"}}
+			constrainedNode := types.ResourceAccessID{
+				Id: resourceID.Id,
+				Constraints: &types.ResourceConstraints{
+					Details: &types.ResourceConstraints_Ssh{Ssh: &types.SSHResourceConstraints{Logins: []string{"root"}}},
+				},
+			}
+			wildcardNode := types.ResourceAccessID{Id: types.ResourceID{ClusterName: testPack.clusterName, Kind: types.KindNode, Name: "*"}}
+			validExpiry := now.Add(teleport.RentARootAccessDuration)
+			t.Run("constrained node resource", func(t *testing.T) {
+				_, err := services.NewAccessRequestWithResources("requester", []string{teleport.RentARootAccessRequestRole}, []types.ResourceAccessID{constrainedNode})
+				require.Error(t, err)
+			})
+
+			for _, tt := range []struct {
+				name                   string
+				requestIDs             []string
+				wantRequiresEnterprise bool
+			}{
+				{name: "generic resource request", requestIDs: []string{newRequest(t, []string{"generic-resource"}, []types.ResourceAccessID{resourceID}, marker, types.RequestState_APPROVED, validExpiry).GetName()}, wantRequiresEnterprise: true},
+				{name: "missing marker", requestIDs: []string{newRequest(t, []string{teleport.RentARootAccessRequestRole}, []types.ResourceAccessID{resourceID}, nil, types.RequestState_APPROVED, validExpiry).GetName()}, wantRequiresEnterprise: true},
+				{name: "wrong marker", requestIDs: []string{newRequest(t, []string{teleport.RentARootAccessRequestRole}, []types.ResourceAccessID{resourceID}, map[string][]string{teleport.RentARootAccessWorkflowAnnotationKey: {"wrong"}}, types.RequestState_APPROVED, validExpiry).GetName()}, wantRequiresEnterprise: true},
+				{name: "additional marker annotation", requestIDs: []string{newRequest(t, []string{teleport.RentARootAccessRequestRole}, []types.ResourceAccessID{resourceID}, map[string][]string{teleport.RentARootAccessWorkflowAnnotationKey: {teleport.RentARootAccessWorkflowAnnotationValue}, "other": {"value"}}, types.RequestState_APPROVED, validExpiry).GetName()}, wantRequiresEnterprise: true},
+				{name: "wrong role", requestIDs: []string{newRequest(t, []string{"extra-resource"}, []types.ResourceAccessID{resourceID}, marker, types.RequestState_APPROVED, validExpiry).GetName()}, wantRequiresEnterprise: true},
+				{name: "extra role", requestIDs: []string{newRequest(t, []string{teleport.RentARootAccessRequestRole, "extra-resource"}, []types.ResourceAccessID{resourceID}, marker, types.RequestState_APPROVED, validExpiry).GetName()}, wantRequiresEnterprise: true},
+				{name: "two resources", requestIDs: []string{newRequest(t, []string{teleport.RentARootAccessRequestRole}, []types.ResourceAccessID{resourceID, secondNode}, marker, types.RequestState_APPROVED, validExpiry).GetName()}},
+				{name: "non-node resource", requestIDs: []string{newRequest(t, []string{teleport.RentARootAccessRequestRole}, []types.ResourceAccessID{nonNode}, marker, types.RequestState_APPROVED, validExpiry).GetName()}},
+				{name: "wildcard node resource", requestIDs: []string{newRequest(t, []string{teleport.RentARootAccessRequestRole}, []types.ResourceAccessID{wildcardNode}, marker, types.RequestState_APPROVED, validExpiry).GetName()}},
+				{name: "pending", requestIDs: []string{newRequest(t, []string{teleport.RentARootAccessRequestRole}, []types.ResourceAccessID{resourceID}, marker, types.RequestState_PENDING, validExpiry).GetName()}},
+				{name: "denied", requestIDs: []string{newRequest(t, []string{teleport.RentARootAccessRequestRole}, []types.ResourceAccessID{resourceID}, marker, types.RequestState_DENIED, validExpiry).GetName()}},
+				{name: "expired", requestIDs: []string{newRequest(t, []string{teleport.RentARootAccessRequestRole}, []types.ResourceAccessID{resourceID}, marker, types.RequestState_APPROVED, now.Add(-time.Minute)).GetName()}},
+				{name: "approval window too long", requestIDs: []string{newRequest(t, []string{teleport.RentARootAccessRequestRole}, []types.ResourceAccessID{resourceID}, marker, types.RequestState_APPROVED, now.Add(2*teleport.RentARootAccessDuration)).GetName()}},
+				{name: "wrong user", requestIDs: []string{newRequestForUser(t, "other-user", []string{teleport.RentARootAccessRequestRole}, []types.ResourceAccessID{resourceID}, marker, types.RequestState_APPROVED, validExpiry).GetName()}},
+				{name: "forged active request", requestIDs: []string{"not-a-persisted-request"}},
+			} {
+				t.Run(tt.name, func(t *testing.T) {
+					_, err := issue(tt.requestIDs...)
+					require.Error(t, err)
+					if tt.wantRequiresEnterprise {
+						require.ErrorContains(t, err, auth.ErrRequiresEnterprise.Error())
+					}
+				})
+			}
+
+			firstRequest := newRequest(t, []string{teleport.RentARootAccessRequestRole}, []types.ResourceAccessID{resourceID}, marker, types.RequestState_APPROVED, validExpiry)
+			secondRequest := newRequest(t, []string{teleport.RentARootAccessRequestRole}, []types.ResourceAccessID{secondNode}, marker, types.RequestState_APPROVED, validExpiry)
+			_, err = issue(firstRequest.GetName(), secondRequest.GetName())
+			require.Error(t, err)
+
+			t.Run("current role configuration no longer derives marker", func(t *testing.T) {
+				role, err := testPack.tlsServer.Auth().GetRole(ctx, "rent-requester")
+				require.NoError(t, err)
+				conditions := role.GetAccessRequestConditions(types.Allow)
+				conditions.Annotations = nil
+				role.SetAccessRequestConditions(types.Allow, conditions)
+				_, err = testPack.tlsServer.Auth().UpsertRole(ctx, role)
+				require.NoError(t, err)
+
+				request := newRequest(t, []string{teleport.RentARootAccessRequestRole}, []types.ResourceAccessID{resourceID}, marker, types.RequestState_APPROVED, validExpiry)
+				_, err = issue(request.GetName())
+				require.ErrorContains(t, err, auth.ErrRequiresEnterprise.Error())
+			})
+		})
+	}
+}
+
+func configureRentARootCertificateTest(t *testing.T, ctx context.Context, testPack *accessRequestTestPack) (*authclient.Client, types.ResourceAccessID) {
+	t.Helper()
+	rootAllow := types.RoleConditions{
+		Logins:     []string{"root"},
+		NodeLabels: types.Labels{types.Wildcard: {types.Wildcard}},
+	}
+	roleSpecs := map[string]types.RoleSpecV6{
+		teleport.RentARootAccessRequestRole: {
+			Allow:   rootAllow,
+			Options: types.RoleOptions{MaxSessionTTL: types.Duration(teleport.RentARootAccessDuration)},
+		},
+		"extra-resource": {
+			Allow: types.RoleConditions{NodeLabels: types.Labels{"env": []string{"extra"}}},
+		},
+		"generic-resource": {
+			Allow: types.RoleConditions{NodeLabels: types.Labels{"env": []string{"extra"}}},
+		},
+		"rent-requester": {
+			Allow: types.RoleConditions{
+				NodeLabels: types.Labels{"env": []string{"prod"}},
+				Request: &types.AccessRequestConditions{
+					SearchAsRoles: []string{teleport.RentARootAccessRequestRole, "extra-resource", "generic-resource"},
+					Annotations: map[string][]string{
+						teleport.RentARootAccessWorkflowAnnotationKey: {teleport.RentARootAccessWorkflowAnnotationValue},
+					},
+				},
+			},
+		},
+	}
+	for name, spec := range roleSpecs {
+		role, err := types.NewRole(name, spec)
+		require.NoError(t, err)
+		_, err = testPack.tlsServer.Auth().UpsertRole(ctx, role)
+		require.NoError(t, err)
+	}
+
+	user, err := testPack.tlsServer.Auth().GetUser(ctx, "requester", false)
+	require.NoError(t, err)
+	user.SetRoles([]string{"rent-requester"})
+	_, err = testPack.tlsServer.Auth().UpsertUser(ctx, user)
+	require.NoError(t, err)
+	requester, err := testPack.tlsServer.NewClient(authtest.TestUser("requester"))
+	require.NoError(t, err)
+	return requester, types.ResourceAccessID{Id: types.ResourceID{
+		ClusterName: testPack.clusterName,
+		Kind:        types.KindNode,
+		Name:        "prod",
+	}}
 }
 
 // testBotAccessRequestReview specifically ensures that a bots output cert

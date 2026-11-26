@@ -19,6 +19,9 @@
 package ui
 
 import (
+	"slices"
+
+	"github.com/gravitational/teleport"
 	"github.com/gravitational/teleport/api/client/proto"
 	"github.com/gravitational/teleport/api/types"
 	"github.com/gravitational/teleport/lib/services"
@@ -70,8 +73,45 @@ type UserContext struct {
 	ConsumedAccessRequestID string `json:"accessRequestId,omitempty"`
 	// AllowedSearchAsRoles is the SearchAsRoles the user has access to for creating access requests.
 	AllowedSearchAsRoles []string `json:"allowedSearchAsRoles"`
+	// CanRequestRootAccess indicates that the user's static roles contain the exact
+	// server-controlled configuration for a root access request. It is nil outside
+	// the OSS build, keeping other editions' context response unchanged.
+	CanRequestRootAccess *bool `json:"canRequestRootAccess,omitempty"`
+	// CanUseRootWithoutRequest indicates that a static role grants root without
+	// the temporary root-access role.
+	CanUseRootWithoutRequest *bool `json:"canUseRootWithoutRequest,omitempty"`
 	// PasswordState specifies whether the user has a password set or not.
 	PasswordSate types.PasswordState `json:"passwordState"`
+}
+
+// CanRequestRootAccess reports whether the user's static roles have the exact
+// configuration required by the root access workflow. The internal role is never
+// serialized; this is only an opaque capability for the web UI.
+func CanRequestRootAccess(roles services.RoleSet) bool {
+	configured := false
+	for _, role := range roles {
+		allow := role.GetAccessRequestConditions(types.Allow)
+		if len(allow.SearchAsRoles) == 0 {
+			continue
+		}
+		if !services.IsRentARootAccessRequestConditions(allow) {
+			return false
+		}
+		configured = true
+	}
+
+	return configured
+}
+
+// CanUseRootWithoutRequest reports whether permanent roles grant the root login.
+func CanUseRootWithoutRequest(roles services.RoleSet) bool {
+	for _, role := range roles {
+		if role.GetName() != teleport.RentARootAccessRequestRole &&
+			slices.Contains(role.GetLogins(types.Allow), "root") {
+			return true
+		}
+	}
+	return false
 }
 
 func getAccessStrategy(roleset services.RoleSet) accessStrategy {

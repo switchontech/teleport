@@ -17,6 +17,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"syscall"
 	"time"
@@ -30,6 +31,36 @@ const (
 	roleName    = "ssh-access"
 	vsUserLabel = "vs-user"
 )
+
+var validVSLogin = regexp.MustCompile(`^[A-Za-z0-9_.-]+$`)
+
+// deploymentSystemLogins includes root, the watcher, and common Ubuntu service
+// identities that must never be copied into the cluster-wide ssh-access role.
+var deploymentSystemLogins = map[string]struct{}{
+	"root":               {},
+	"daemon":             {},
+	"nobody":             {},
+	"gdm":                {},
+	"sshd":               {},
+	"systemd-network":    {},
+	"systemd-resolve":    {},
+	"messagebus":         {},
+	"_apt":               {},
+	"ssh-access-watcher": {},
+}
+
+type roleClient interface {
+	GetRole(context.Context, string) (types.Role, error)
+	UpsertRole(context.Context, types.Role) (types.Role, error)
+}
+
+func isAllowedVSLogin(login string) bool {
+	if login == "." || login == ".." || !validVSLogin.MatchString(login) {
+		return false
+	}
+	_, reserved := deploymentSystemLogins[login]
+	return !reserved
+}
 
 func main() {
 	logger := slog.New(slog.NewTextHandler(os.Stdout, nil))
@@ -111,7 +142,7 @@ func run(ctx context.Context, logger *slog.Logger, proxyAddr, identityPath, role
 	}
 }
 
-func handleEvent(ctx context.Context, logger *slog.Logger, clt *client.Client, event types.Event, roleFilePath string) {
+func handleEvent(ctx context.Context, logger *slog.Logger, clt roleClient, event types.Event, roleFilePath string) {
 	if event.Type != types.OpPut {
 		return
 	}
@@ -122,7 +153,9 @@ func handleEvent(ctx context.Context, logger *slog.Logger, clt *client.Client, e
 	}
 
 	vsUser := node.GetAllLabels()[vsUserLabel]
-	if vsUser == "" {
+	if !isAllowedVSLogin(vsUser) {
+		// Do not log the label: an invalid value can contain control characters.
+		logger.Warn("ignoring invalid VS login label")
 		return
 	}
 

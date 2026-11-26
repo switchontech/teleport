@@ -69,6 +69,7 @@ import { JoinTokens } from './JoinTokens/JoinTokens';
 import { Locks } from './LocksV2/Locks';
 import { NewLockView } from './LocksV2/NewLock';
 import { ManagedUpdates } from './ManagedUpdates';
+import { Requests as RootRequests } from './RentARoot/Requests';
 import { RolesContainer as Roles } from './Roles';
 import { SessionsContainer as Sessions } from './Sessions';
 import { Support } from './Support';
@@ -107,6 +108,31 @@ class AccessRequests implements TeleportFeature {
       return cfg.routes.accessRequest;
     },
     searchableTags: ['access requests'],
+  };
+}
+
+export class FeatureRootAccessRequests implements TeleportFeature {
+  category = NavigationCategory.ZeroTrustAccess;
+
+  route = {
+    title: NavTitle.RootAccessRequests,
+    path: cfg.routes.rootRequests,
+    exact: true,
+    component: RootRequests,
+  };
+
+  hasAccess(flags: FeatureFlags): boolean {
+    return flags.rootAccessRequests;
+  }
+
+  navigationItem = {
+    title: NavTitle.RootAccessRequests,
+    icon: ListThin,
+    exact: true,
+    getLink() {
+      return cfg.getRentARootRequestsRoute();
+    },
+    searchableTags: ['requests', 'root access'],
   };
 }
 
@@ -978,6 +1004,7 @@ export function getOSSFeatures(): TeleportFeature[] {
 
     // - Identity
     new AccessRequests(),
+    new FeatureRootAccessRequests(),
     new FeatureLocks(),
     new FeatureNewLock(),
     new FeatureWorkloadIdentity(),

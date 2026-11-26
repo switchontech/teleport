@@ -20,12 +20,40 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 
 log()  { echo "==> $*"; }
 die()  { echo "ERROR: $*" >&2; exit 1; }
 
+check_source_tree() {
+    git -C "$REPO_ROOT" diff --quiet || die "refusing release build: tracked source has unstaged changes"
+    git -C "$REPO_ROOT" diff --cached --quiet || die "refusing release build: tracked source has staged changes"
+    if git -C "$REPO_ROOT" ls-files --others --exclude-standard | grep -q .; then
+        die "refusing release build: source has untracked files"
+    fi
+}
+
+prepare_source_revision() {
+    local checkout_revision
+    checkout_revision="$(git -C "$REPO_ROOT" rev-parse HEAD)"
+    if [[ -n "${SOURCE_REVISION:-}" && "$SOURCE_REVISION" != "$checkout_revision" ]]; then
+        die "SOURCE_REVISION must match the clean checkout's HEAD"
+    fi
+    SOURCE_REVISION="${SOURCE_REVISION:-$checkout_revision}"
+    [[ "$SOURCE_REVISION" =~ ^[0-9a-f]{40}$ ]] || die "SOURCE_REVISION must be a lowercase 40-character Git SHA"
+    export SOURCE_REVISION
+}
+
 [[ $EUID -eq 0 ]] && die "Don't run this with sudo — just: bash build-and-run.sh (needs the docker group, not root)."
 
+if [[ "${1:-}" == "--check-source-tree" ]]; then
+    [[ $# -eq 1 ]] || die "--check-source-tree takes no other arguments"
+    check_source_tree
+    prepare_source_revision
+    log "Source tree is clean for a release build."
+    exit 0
+fi
+[[ $# -eq 0 ]] || die "usage: bash build-and-run.sh [--check-source-tree]"
 
 log "[1/6] Checking .env"
 if [[ ! -f "$SCRIPT_DIR/.env" ]]; then
@@ -33,6 +61,12 @@ if [[ ! -f "$SCRIPT_DIR/.env" ]]; then
     log "  Created .env from .env.example — edit it then re-run."
     exit 0
 fi
+
+check_source_tree
+
+# The Docker build context intentionally excludes .git. Preserve a caller- or
+# release-supplied immutable revision only after the copied source is clean.
+prepare_source_revision
 
 log "[2/6] Building + starting Teleport (first run: ~15-20 min; later runs reuse Docker's layer + BuildKit cache mounts for the Go build)"
 cd "$SCRIPT_DIR"

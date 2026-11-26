@@ -1,0 +1,125 @@
+---
+title: Rent-a-Root SSH Access
+sidebar_label: Rent-a-Root SSH Access
+sidebar_position: 8
+description: Operate the deployment-specific temporary root SSH workflow.
+tags:
+ - access-requests
+ - ssh
+ - privileged-access
+---
+
+This deployment-specific workflow grants temporary `root` SSH access to one
+node at a time. It is not a general Teleport Community Edition resource-request
+feature and is available only in this repository's source-built OSS image.
+
+## Eligibility and request scope
+
+An eligible user must already be able to reach the target node using their
+ordinary roles and shared `ssh-access` login. Root access adds to that normal
+access; it does not replace it. The internal role used to create the temporary
+certificate is never assigned directly to users and is never displayed in the
+requester or reviewer UI.
+
+From **Zero Trust Access > Resources**, open a node and select **Request root
+access**. Supply a reason. Each request contains one immutable node ID:
+
+- Requests for different nodes are independent.
+- A pending or approved request blocks another request for the same node.
+- A denied or expired request no longer blocks a new request for that node; the
+  new request has a distinct ID and its own lifetime. If the denied request was
+  already activated, first use **End root access** (or wait for the session to
+  expire); its still-scoped browser session takes precedence over a new request.
+
+The deployment's `ssh-access-watcher` maintains the ordinary shared login list
+from a node's `vs-user` label. It rejects `root`, selected deployment service
+accounts, and malformed or unsafe label values, so the watcher cannot add root
+to `ssh-access`. It is not a complete Linux service-account detector:
+dynamically named service accounts remain a residual risk and require operator
+role review before rollout.
+
+## Review and lifecycle
+
+Review requests at **Zero Trust Access > Requests**. Only the deployment's
+`super-admin` configuration can review them: it grants `list`, `read`, and
+`update` permissions for `access_request`. Review actions require MFA, and a
+reviewer cannot approve their own request.
+
+The Requests view refreshes every three seconds and refreshes immediately after
+an action. It retains current pending, approved, and denied statuses until the
+workflow record expires. A denial after approval is final for the workflow
+record: denial wins, and it cannot be approved again.
+
+| State | Time limit | Operator and requester behavior |
+| --- | --- | --- |
+| Pending | One hour from creation | Review or let it expire. An expired pending request cannot be approved. |
+| Approved | One hour from the first approval | The requester selects **Activate root access**. This renews the browser session without logging out; start a new SSH connection as `root`. |
+| Denied | Until the original workflow record expires | The requester can submit a fresh request for the node, unless this request already activated the current browser session; use **End root access** or wait for expiry first. |
+| Ended or expired | Root certificate expiry | Select **End root access** to switch the browser session back to normal roles. If it has already expired, reauthenticate normally and make a fresh request if needed. |
+
+The internal root role uses only stock role syntax and permits root generally
+at the role-label layer. On activation, the server writes the approved node's
+exact immutable resource ID to the SSH certificate's
+`AllowedResourceAccessIDs`; the stock node enforces that exact match. The
+TLS/web identity deliberately contains no allowed-resource IDs, so the user's
+ordinary nodes, apps, and desktops remain visible. While Rent-a-Root is active,
+the normal Connect menu hides `root`; root SSH is opened only from the
+dedicated root-access action. A super admin with permanent root permission
+still sees `root` in the normal menu. Root
+SCP/SFTP/file copy is usable only while that certificate is valid. The `cloud-read-access`
+base-role policy also permits file copy for ordinary sessions, so file copy is
+not globally exclusive to the root window. The documented eligible base-role
+combination disables agent forwarding; because Teleport OR-combines this option
+across roles, operators must ensure no other active role enables it. Command
+and network activity is recorded in the audit log.
+
+Creation emits an access-request create event. Approve and deny use the
+dedicated endpoint and emit access-request update events, not a separate review
+event. Session renewal emits no separate use event; subsequent SSH events carry
+the active request ID.
+
+Denial does not revoke a root certificate that was already issued and does not
+disconnect an existing SSH connection. Revocation was intentionally not
+implemented: the connection remains valid only until its original certificate
+expiry.
+
+## Cluster boundary and recovery
+
+This deployment supports requests only in its root cluster. A request routed to
+a leaf cluster is rejected. Do not use a request to transfer root access
+between clusters.
+
+If an action fails, reload the page to obtain the current status. For a failed
+review or activation, complete a fresh MFA challenge and retry only if the
+request is still current. For a stale approval, use normal sign-in or **End
+root access** to recover the base session, then create and approve a new
+request. Check the access-request create/update and SSH audit events before
+retrying.
+
+## Server-only rollout and recovery
+
+Existing stock Teleport 18.10 VS nodes that registered through the old
+installer already work: their `vs-id`, `vs-user`, and `env` labels are enough.
+Do **not** rerun `deploy/vs/setup.sh`, alter VS labels, or install a VS update
+for this feature. Reapply `deploy/server/roles/rent-a-root.yaml`, then rebuild
+and restart the server deployment. If an SSH connection is not scoped as
+expected after rollout, verify the rebuilt server's SSH certificate includes
+the approved node resource ID and reapply the server role; leave the VS setup
+unchanged.
+
+## Source-build and release requirements
+
+This feature is built from the public source tree as `modules.BuildOSS`; it is
+not a Teleport-distributed Community binary. It uses no Enterprise license,
+assets, dependencies, entitlements, or `e/` implementation imports. The
+deployment source is licensed under AGPL-3.0-or-later. These operational notes
+are not legal advice or a legal-compliance guarantee.
+
+For every deployed image, release automation supplies an immutable
+`SOURCE_REVISION` build argument. The image records it in
+`org.opencontainers.image.revision`, labels the image
+`org.opencontainers.image.teleport.build-type=oss-source`, and exposes the
+same revision through the source-code footer and the Teleport version git
+reference. Operators must keep that revision's corresponding source available.
+Run the release preflight and artifact checks in `deploy/server/README.md` from
+that same source revision before deployment.

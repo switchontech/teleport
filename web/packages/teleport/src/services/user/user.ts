@@ -53,6 +53,10 @@ const service = {
       });
   },
 
+  refreshUserContext() {
+    return this.fetchUserContext(false);
+  },
+
   fetchAccessGraphFeatures(): Promise<object> {
     return api.get(cfg.getAccessGraphFeaturesUrl());
   },

@@ -57,6 +57,8 @@ spec:
         verbs: [list, read]
       - resources: [session_tracker]
         verbs: [list, read]
+      - resources: [access_request]
+        verbs: [list, read, update]
 
       # From built-in "editor" — full cluster config admin.
       - resources: [user]

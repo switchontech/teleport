@@ -956,6 +956,13 @@ func (h *Handler) bindDefaultEndpoints() {
 
 	// web context
 	h.GET("/webapi/sites/:site/context", h.WithClusterAuth(h.getUserContext))
+	if modules.GetModules().BuildType() == modules.BuildOSS {
+		h.POST("/webapi/sites/:site/rent-a-root/requests", h.WithClusterAuth(h.createRentARootRequest))
+		h.GET("/webapi/sites/:site/rent-a-root/requests/mine", h.WithClusterAuth(h.listMyRentARootRequests))
+		h.GET("/webapi/sites/:site/rent-a-root/requests", h.WithClusterAuth(h.listRentARootRequests))
+		h.POST("/webapi/sites/:site/rent-a-root/requests/:id/approve", h.WithClusterAuth(h.approveRentARootRequest))
+		h.POST("/webapi/sites/:site/rent-a-root/requests/:id/deny", h.WithClusterAuth(h.denyRentARootRequest))
+	}
 
 	// Database access handlers.
 	h.GET("/webapi/sites/:site/databases", h.WithClusterAuth(h.clusterDatabasesGet))
@@ -1385,13 +1392,41 @@ func (h *Handler) getUserContext(w http.ResponseWriter, r *http.Request, p httpr
 		return nil, trace.Wrap(err)
 	}
 
+	requestableRoles := res.RequestableRoles
+	allowedSearchAsRoles := accessChecker.GetAllowedSearchAsRoles()
+	if modules.GetModules().BuildType() == modules.BuildOSS {
+		// The root workflow has its own opaque capability and endpoints. Keep
+		// its implementation role out of the generic access-request response.
+		requestableRoles = withoutRentARootRole(requestableRoles)
+		allowedSearchAsRoles = withoutRentARootRole(allowedSearchAsRoles)
+	}
 	userContext.AccessCapabilities = ui.AccessCapabilities{
-		RequestableRoles:   res.RequestableRoles,
+		RequestableRoles:   requestableRoles,
 		SuggestedReviewers: res.SuggestedReviewers,
 		RequireReason:      res.RequireReason,
 	}
 
-	userContext.AllowedSearchAsRoles = accessChecker.GetAllowedSearchAsRoles()
+	userContext.AllowedSearchAsRoles = allowedSearchAsRoles
+	if modules.GetModules().BuildType() == modules.BuildOSS {
+		canRequestRootAccess := false
+		canUseRootWithoutRequest := false
+		userContext.CanRequestRootAccess = &canRequestRootAccess
+		userContext.CanUseRootWithoutRequest = &canUseRootWithoutRequest
+		staticRoles, err := services.FetchRolesForUser(user, clt)
+		if err != nil {
+			return nil, trace.Wrap(err)
+		}
+		canUseRootWithoutRequest = ui.CanUseRootWithoutRequest(staticRoles)
+		if c.cfg.Session.GetConsumedAccessRequestID() == "" {
+			identity, err := c.GetIdentity()
+			if err != nil {
+				return nil, trace.Wrap(err)
+			}
+			if len(identity.ActiveRequests) == 0 {
+				canRequestRootAccess = ui.CanRequestRootAccess(staticRoles)
+			}
+		}
+	}
 
 	userContext.Cluster, err = ui.GetClusterDetails(r.Context(), cluster)
 	if err != nil {

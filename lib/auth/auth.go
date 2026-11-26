@@ -3651,6 +3651,113 @@ func (a *Server) GenerateUserCerts(ctx context.Context, req cert.Request) (*prot
 	return generateCert(ctx, a, req, types.UserCA)
 }
 
+// validatedRentARootCertificateExpiry accepts the one source-build-only
+// exception to the Resource Access Request edition gate and returns its
+// absolute expiry and exact persisted node resource. The resource is written
+// only to the SSH certificate so the web/TLS identity remains unscoped.
+func (a *Server) validatedRentARootCertificateExpiry(ctx context.Context, req cert.Request) (time.Time, types.ResourceAccessID, bool) {
+	if req.User == nil || len(req.ActiveRequests) != 1 || req.ActiveRequests[0] == "" || req.TTL <= 0 {
+		return time.Time{}, types.ResourceAccessID{}, false
+	}
+
+	accessRequests, err := a.GetAccessRequests(ctx, types.AccessRequestFilter{
+		User: req.User.GetName(),
+		ID:   req.ActiveRequests[0],
+	})
+	if err != nil || len(accessRequests) != 1 {
+		return time.Time{}, types.ResourceAccessID{}, false
+	}
+	accessRequest := accessRequests[0]
+	if accessRequest.GetName() != req.ActiveRequests[0] ||
+		accessRequest.GetUser() != req.User.GetName() ||
+		!accessRequest.GetState().IsApproved() ||
+		!teleport.IsRentARootAccessRequest(accessRequest.GetRoles(), accessRequest.GetSystemAnnotations()) {
+		return time.Time{}, types.ResourceAccessID{}, false
+	}
+
+	now := a.clock.Now().UTC()
+	accessExpiry := accessRequest.GetAccessExpiry()
+	requestExpiry := accessRequest.Expiry()
+	assumeStart := accessRequest.GetAssumeStartTime()
+	if !accessExpiry.After(now) || !requestExpiry.After(now) || !requestExpiry.Equal(accessExpiry) ||
+		assumeStart == nil || assumeStart.After(now) ||
+		accessExpiry.Sub(*assumeStart) <= 0 || accessExpiry.Sub(*assumeStart) > teleport.RentARootAccessDuration {
+		return time.Time{}, types.ResourceAccessID{}, false
+	}
+
+	requestedResourceAccessID, rentARoot, err := rentARootNodeResource(accessRequest)
+	if err != nil || !rentARoot {
+		return time.Time{}, types.ResourceAccessID{}, false
+	}
+
+	// Recompute the workflow marker from the requester's current static roles.
+	// A persisted marker alone could have been written outside normal request creation.
+	// Use a short synthetic approval window so this checks workflow derivation,
+	// rather than revalidating the historical certificate lifetime.
+	validated := accessRequest.Copy()
+	validated.SetAssumeStartTime(now)
+	validated.SetAccessExpiry(now.Add(time.Minute))
+	validated.SetExpiry(now.Add(time.Minute))
+	if err := services.ValidateAccessRequestForUser(ctx, a.clock, a, validated, tlsca.Identity{}, services.WithExpandVars(true)); err != nil ||
+		!teleport.IsRentARootAccessRequest(validated.GetRoles(), validated.GetSystemAnnotations()) ||
+		!slices.Equal(accessRequest.GetRoles(), validated.GetRoles()) {
+		return time.Time{}, types.ResourceAccessID{}, false
+	}
+	validatedResourceAccessIDs := validated.GetAllRequestedResourceIDs()
+	if len(validatedResourceAccessIDs) != 1 ||
+		!sameRentARootNodeResource(requestedResourceAccessID, validatedResourceAccessIDs[0]) {
+		return time.Time{}, types.ResourceAccessID{}, false
+	}
+
+	userState, err := a.GetUserOrLoginState(ctx, req.User.GetName())
+	if err != nil {
+		return time.Time{}, types.ResourceAccessID{}, false
+	}
+	expectedRoles := append(slices.Clone(userState.GetRoles()), teleport.RentARootAccessRequestRole)
+	if !sameRentARootRoleSet(req.CheckerContext.CertParams().UnscopedCertParams().RoleNames(), expectedRoles) {
+		return time.Time{}, types.ResourceAccessID{}, false
+	}
+
+	return accessExpiry, requestedResourceAccessID, true
+}
+
+func rentARootNodeResource(accessRequest types.AccessRequest) (types.ResourceAccessID, bool, error) {
+	if !teleport.IsRentARootAccessRequest(accessRequest.GetRoles(), accessRequest.GetSystemAnnotations()) {
+		return types.ResourceAccessID{}, false, nil
+	}
+	resources := accessRequest.GetAllRequestedResourceIDs()
+	if len(resources) != 1 || !isExactRentARootNodeResource(resources[0]) {
+		return types.ResourceAccessID{}, false, trace.AccessDenied("root access request is not available")
+	}
+	return resources[0], true, nil
+}
+
+func isExactRentARootNodeResource(resourceAccessID types.ResourceAccessID) bool {
+	resourceID := resourceAccessID.GetResourceID()
+	return resourceAccessID.GetConstraints() == nil &&
+		resourceID.ClusterName != "" && resourceID.ClusterName != "*" &&
+		resourceID.Kind == types.KindNode &&
+		resourceID.Name != "" && resourceID.Name != "*" &&
+		resourceID.SubResourceName == ""
+}
+
+func sameRentARootNodeResource(left, right types.ResourceAccessID) bool {
+	leftID, rightID := left.GetResourceID(), right.GetResourceID()
+	return left.GetConstraints() == nil && right.GetConstraints() == nil &&
+		leftID.ClusterName == rightID.ClusterName &&
+		leftID.Kind == rightID.Kind &&
+		leftID.Name == rightID.Name &&
+		leftID.SubResourceName == rightID.SubResourceName
+}
+
+func sameRentARootRoleSet(left, right []string) bool {
+	left = slices.Clone(left)
+	right = slices.Clone(right)
+	slices.Sort(left)
+	slices.Sort(right)
+	return slices.Equal(left, right)
+}
+
 // generateOpenSSHCert generates certificates signed with OpenSSH CA
 func (a *Server) generateOpenSSHCert(ctx context.Context, req cert.Request) (*proto.Certs, error) {
 	return generateCert(ctx, a, req, types.OpenSSHCA)
@@ -3670,8 +3777,32 @@ func generateCert(ctx context.Context, a *Server, req cert.Request, caType types
 		}
 	}
 
+	var (
+		rentARootAccessExpiry             time.Time
+		rentARootAllowedResourceAccessIDs []types.ResourceAccessID
+	)
 	if unscoped := req.CheckerContext.CertParams().UnscopedCertParams(); unscoped != nil {
-		if len(unscoped.GetAllowedResourceAccessIDs()) > 0 && modules.GetModules().BuildType() != modules.BuildEnterprise {
+		buildType := modules.GetModules().BuildType()
+		if slices.Contains(unscoped.RoleNames(), teleport.RentARootAccessRequestRole) {
+			if buildType != modules.BuildOSS || len(unscoped.GetAllowedResourceAccessIDs()) != 0 {
+				return nil, trace.Errorf("resource access requests: %w", ErrRequiresEnterprise)
+			}
+			var (
+				rentARootResourceAccessID types.ResourceAccessID
+				valid                     bool
+			)
+			rentARootAccessExpiry, rentARootResourceAccessID, valid = a.validatedRentARootCertificateExpiry(ctx, req)
+			if !valid {
+				return nil, trace.Errorf("resource access requests: %w", ErrRequiresEnterprise)
+			}
+			rentARootAllowedResourceAccessIDs = []types.ResourceAccessID{rentARootResourceAccessID}
+			remaining := rentARootAccessExpiry.Sub(a.clock.Now().UTC())
+			if remaining <= 0 {
+				return nil, trace.AccessDenied("access request has expired")
+			}
+			req.TTL = min(req.TTL, remaining)
+		}
+		if allowedResourceAccessIDs := unscoped.GetAllowedResourceAccessIDs(); len(allowedResourceAccessIDs) > 0 && buildType != modules.BuildEnterprise {
 			return nil, trace.Errorf("resource access requests: %w", ErrRequiresEnterprise)
 		}
 	}
@@ -3761,7 +3892,19 @@ func generateCert(ctx context.Context, a *Server, req cert.Request, caType types
 		}
 	}
 
-	notAfter := a.clock.Now().UTC().Add(sessionTTL)
+	issuanceNow := a.clock.Now().UTC()
+	notAfter := issuanceNow.Add(sessionTTL)
+	var rentARootSSHNotAfter time.Time
+	if !rentARootAccessExpiry.IsZero() {
+		if !rentARootAccessExpiry.After(issuanceNow) {
+			return nil, trace.AccessDenied("access request has expired")
+		}
+		if rentARootAccessExpiry.Before(notAfter) {
+			notAfter = rentARootAccessExpiry
+			sessionTTL = notAfter.Sub(issuanceNow)
+		}
+		rentARootSSHNotAfter = notAfter
+	}
 
 	attestedKeyPolicy := keys.PrivateKeyPolicyNone
 	requiredKeyPolicy, err := certParams.PrivateKeyPolicy(readOnlyAuthPref.GetPrivateKeyPolicy())
@@ -3896,6 +4039,12 @@ func generateCert(ctx context.Context, a *Server, req cert.Request, caType types
 		// TODO(kiosion): DELETE in 20.0.0
 		allowedResourceIDs, _ = types.UnwrapResourceAccessIDs(allowedResourceAccessIDs)
 	}
+	sshAllowedResourceIDs := allowedResourceIDs
+	sshAllowedResourceAccessIDs := allowedResourceAccessIDs
+	if len(rentARootAllowedResourceAccessIDs) > 0 {
+		sshAllowedResourceAccessIDs = rentARootAllowedResourceAccessIDs
+		sshAllowedResourceIDs, _ = types.UnwrapResourceAccessIDs(sshAllowedResourceAccessIDs)
+	}
 
 	var signedSSHCert []byte
 	if req.SSHPublicKey != nil {
@@ -3914,6 +4063,7 @@ func generateCert(ctx context.Context, a *Server, req cert.Request, caType types
 			CASigner:          sshSigner,
 			PublicUserKey:     req.SSHPublicKey,
 			TTL:               sessionTTL,
+			NotAfter:          rentARootSSHNotAfter,
 			CertificateFormat: certificateFormat,
 			Identity: sshca.Identity{
 				Username:                 req.User.GetName(),
@@ -3939,8 +4089,8 @@ func generateCert(ctx context.Context, a *Server, req cert.Request, caType types
 				DelegationSessionID:      req.DelegationSessionID,
 				JoinToken:                req.JoinToken,
 				CertificateExtensions:    certificateExtensions,
-				AllowedResourceIDs:       allowedResourceIDs,
-				AllowedResourceAccessIDs: allowedResourceAccessIDs,
+				AllowedResourceIDs:       sshAllowedResourceIDs,
+				AllowedResourceAccessIDs: sshAllowedResourceAccessIDs,
 				ConnectionDiagnosticID:   req.ConnectionDiagnosticID,
 				PrivateKeyPolicy:         attestedKeyPolicy,
 				DeviceID:                 req.DeviceExtensions.DeviceID,
@@ -5230,7 +5380,16 @@ func (a *Server) ExtendWebSession(ctx context.Context, req authclient.WebSession
 		roles = apiutils.Deduplicate(roles)
 		accessRequests = apiutils.Deduplicate(append(accessRequests, req.AccessRequestID))
 
-		if len(accessRequest.GetAllRequestedResourceIDs()) > 0 {
+		_, rentARoot, err := rentARootNodeResource(accessRequest)
+		if err != nil {
+			return nil, trace.Wrap(err)
+		}
+		if rentARoot {
+			if len(allowedResourceAccessIDs) > 0 {
+				return nil, trace.BadParameter("user is already logged in with a resource access request, cannot assume another")
+			}
+			allowedResourceAccessIDs = nil
+		} else if len(accessRequest.GetAllRequestedResourceIDs()) > 0 {
 			// There's not a consistent way to merge multiple resource access
 			// requests, a user may be able to request access to different resources
 			// with different roles which should not overlap.
@@ -5271,6 +5430,7 @@ func (a *Server) ExtendWebSession(ctx context.Context, req authclient.WebSession
 		// Set default roles and expiration.
 		expiresAt = prevSession.GetLoginTime().UTC().Add(sessionTTL)
 		roles = userState.GetRoles()
+		traits = userState.GetTraits()
 		accessRequests = nil
 	}
 
@@ -6061,6 +6221,16 @@ func (a *Server) CreateAccessRequestV2(ctx context.Context, req types.AccessRequ
 	if err := services.ValidateAccessRequestForUser(ctx, a.clock, a, req, identity, expandOpts); err != nil {
 		return nil, trace.Wrap(err)
 	}
+	if err := a.validateRentARootAccessRequestCreation(ctx, req, identity); err != nil {
+		return nil, trace.Wrap(err)
+	}
+	if isRentARootAccessRequestCreation(req) {
+		// The validator may read a later clock value while deriving the pending
+		// expiry. The creation timestamp above is the authoritative server time.
+		expiry := teleport.RentARootPendingExpiry(req.GetCreationTime())
+		req.SetAccessExpiry(expiry)
+		req.SetExpiry(expiry)
+	}
 
 	// Look for user groups and associated applications to the request.
 	requestedResourceIDs, err := a.appendImplicitlyRequiredResources(ctx, req.GetRequestedResourceIDs())
@@ -6235,6 +6405,63 @@ func (a *Server) CreateAccessRequestV2(ctx context.Context, req types.AccessRequ
 		strconv.Itoa(len(req.GetRoles())),
 		strconv.Itoa(len(req.GetAllRequestedResourceIDs()))).Inc()
 	return req, nil
+}
+
+func isRentARootAccessRequestCreation(req types.AccessRequest) bool {
+	return modules.GetModules().BuildType() == modules.BuildOSS &&
+		teleport.IsRentARootAccessRequest(req.GetRoles(), req.GetSystemAnnotations())
+}
+
+// validateRentARootAccessRequestCreation requires the requester to have
+// ordinary current access to the node before requesting the temporary role.
+// It deliberately builds a checker from static user roles only: requestable
+// and currently requested roles must not make a node requestable.
+func (a *Server) validateRentARootAccessRequestCreation(ctx context.Context, req types.AccessRequest, identity tlsca.Identity) error {
+	if !isRentARootAccessRequestCreation(req) {
+		return nil
+	}
+	if !req.GetState().IsPending() {
+		return trace.AccessDenied("root access request is not available")
+	}
+	if identity.Username != req.GetUser() || len(identity.ActiveRequests) != 0 {
+		return trace.AccessDenied("root access request is not available")
+	}
+	resources := req.GetAllRequestedResourceIDs()
+	if len(resources) != 1 || !isExactRentARootNodeResource(resources[0]) {
+		return trace.AccessDenied("root access request is not available")
+	}
+	clusterName, err := a.GetClusterName(ctx)
+	if err != nil {
+		return trace.Wrap(err)
+	}
+	resource := resources[0].GetResourceID()
+	if resource.ClusterName != clusterName.GetClusterName() {
+		return trace.AccessDenied("root access request is not available")
+	}
+	user, err := a.GetUser(ctx, req.GetUser(), false)
+	if err != nil {
+		return trace.Wrap(err)
+	}
+	accessInfo := services.AccessInfoFromUserState(user)
+	accessInfo.Roles = slices.DeleteFunc(accessInfo.Roles, func(role string) bool {
+		return role == teleport.RentARootAccessRequestRole
+	})
+	checker, err := services.NewAccessChecker(accessInfo, clusterName.GetClusterName(), a)
+	if err != nil {
+		return trace.Wrap(err)
+	}
+	state, err := services.AccessStateFromTLSIdentity(ctx, &identity, checker, a)
+	if err != nil {
+		return trace.Wrap(err)
+	}
+	node, err := a.GetNode(ctx, apidefaults.Namespace, resource.Name)
+	if err != nil {
+		return trace.AccessDenied("node is not available")
+	}
+	if err := checker.CheckAccess(node, state); err != nil {
+		return trace.AccessDenied("node is not available")
+	}
+	return nil
 }
 
 // appendImplicitlyRequiredResources examines the set of requested resources and adds

@@ -97,6 +97,9 @@ type UserCertificateRequest struct {
 	// TTL defines how long a certificate is valid for (if specified, ValidAfter/ValidBefore within the
 	// identity must not be set).
 	TTL time.Duration
+	// NotAfter, when set, caps the certificate expiry to the earlier of this
+	// absolute time and the TTL-derived expiry.
+	NotAfter time.Time
 	// CertificateFormat is the format of the SSH certificate.
 	CertificateFormat string
 	// Identity is the user identity to be encoded in the certificate.

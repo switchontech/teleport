@@ -417,6 +417,21 @@ test('undefined values in context response gives proper default values', async (
   });
 });
 
+test('preserves the opaque root access capability from the user context', async () => {
+  jest.spyOn(api, 'get').mockResolvedValue({
+    authType: 'local',
+    userName: 'foo',
+    cluster: {},
+    canRequestRootAccess: true,
+    canUseRootWithoutRequest: true,
+  });
+
+  const response = await user.fetchUserContext(false);
+
+  expect(response.canRequestRootAccess).toBe(true);
+  expect(response.canUseRootWithoutRequest).toBe(true);
+});
+
 test('fetch users, null response values gives empty array', async () => {
   jest.spyOn(api, 'get').mockResolvedValue(null);
   let response = await user.fetchUsers();

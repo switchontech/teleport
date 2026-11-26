@@ -1,5 +1,57 @@
 # Teleport Server — Setup & Ops
 
+## Source build, AGPL, and production release gate
+
+This deployment builds the public source tree as an OSS (modules.BuildOSS)
+build under AGPL-3.0-or-later. It is not a Teleport-distributed Community
+binary: build.assets/LICENSE-community governs those distributed Community
+binaries (including its under-100-employee and under-US$10-million eligibility
+terms) and does not replace the source build's AGPL obligations.
+
+Remote users can use the visible **Source code** link in the AGPL footer to
+obtain the exact deployed revision of this fork, including this deployment's
+Dockerfile and install scripts. Release automation must supply an immutable
+commit SHA to Docker as SOURCE_REVISION. The image records that value in
+org.opencontainers.image.revision and marks itself
+org.opencontainers.image.teleport.build-type=oss-source; teleport version also
+prints the revision as its git reference. Do not deploy a source build without
+that build argument and an accessible corresponding-source revision.
+`build-and-run.sh` preserves a release-supplied `SOURCE_REVISION`; for a local
+one-shot release build it derives the value from the checked-out `HEAD` only
+after verifying that tracked, staged, and untracked source changes are absent.
+Use `bash deploy/server/build-and-run.sh --check-source-tree` to run that
+preflight without building. When invoking Compose directly, export
+`SOURCE_REVISION` first and run the source gate from a clean tree.
+
+Before any production deployment, obtain counsel sign-off for the AGPL source
+offer process, distribution model, branding/trademark position, patents, and
+customer contracts. Engineering checks do not determine legal compliance.
+
+Run the source gate before release, then check the artifact that will be
+deployed:
+
+```bash
+bash deploy/server/verify-community-build.sh
+bash deploy/server/verify-community-build.sh --expected-revision "$(git rev-parse HEAD)" --binary build/teleport
+bash deploy/server/verify-community-build.sh --expected-revision "$(git rev-parse HEAD)" --image teleport_deployment:latest
+```
+
+Build a release image with the same immutable revision:
+
+~~~bash
+bash deploy/server/build-and-run.sh --check-source-tree
+docker build --build-arg SOURCE_REVISION="$(git rev-parse HEAD)" -f deploy/server/Dockerfile .
+~~~
+
+The image form requires Docker. The check rejects a missing or mismatched
+revision, a non-OSS Docker build override, a missing source-offer footer, or
+e/ imports in files that implement the rent-a-root workflow. OCI labels make
+the image check able to identify this source-build pipeline. A raw binary has
+no reliable edition/provenance field in its default version output, so its
+check is limited to the expected git revision and explicit Enterprise wording;
+it cannot prove that the binary was produced by this Dockerfile. No check
+proves legal compliance or inspects enterprise code unrelated to this workflow.
+
 ## What this is
 
 One-shot Docker-based deployment of our custom Teleport fork
@@ -122,6 +174,67 @@ tells you to edit it. Edit `.env` (reference below), re-run.
 
 Deliberately **no** per-VS custom roles and **no** per-user trait-based
 logins — both were tried and rejected as unmaintainable at scale.
+
+## Rent-a-Root: temporary root SSH
+
+Rent-a-Root is a source-build-only, one-node-at-a-time emergency access
+workflow. It does not change the normal access model: an eligible user keeps
+their ordinary shared `ssh-access` login and can request `root` only for a node
+they can already reach. The internal role that supplies `root` is applied only
+to the short-lived session; do not assign it to users or show it in user-facing
+instructions.
+
+- A request needs a reason, names one immutable node ID, and is pending for one
+  hour from creation. Requests for different nodes are independent, but a
+  pending or approved request blocks another request for the same node. A new
+  request is possible after denial or expiry, except that a session already
+  activated from a later-denied request must be ended (or expire) first.
+- A `super-admin` reviews in **Zero Trust Access > Requests**. The role needs
+  `list`, `read`, and `update` on `access_request`; review is MFA-protected.
+  The Requests view refreshes every three seconds and immediately after an
+  action. It shows the current pending, approved, and denied states; a denial
+  wins over an approval.
+- The first approval starts the one-hour root window. Activating it renews the
+  browser session without a logout, then requires a new SSH connection as
+  `root`. Use **End root access** to switch the browser session back to normal
+  roles. Existing SSH connections are not elevated.
+- The internal role uses only stock role syntax and permits `root` generally at
+  the role-label layer. The server writes the approved node's exact immutable
+  resource ID only to the SSH certificate's allowed-resource fields, which
+  stock nodes enforce. The TLS/web identity intentionally has no allowed
+  resource IDs, so ordinary nodes, apps, and desktops remain visible. While
+  Rent-a-Root is active, the normal Connect menu hides `root`; use the
+  dedicated root action. A super admin with permanent root permission still
+  sees `root` there. Root SCP/SFTP is
+  usable only during its certificate window. The `cloud-read-access` base-role
+  policy also permits ordinary-session file copy, so this does not make file
+  copy globally exclusive to the root window. The documented eligible-role
+  combination disables agent forwarding; Teleport OR-combines that option, so
+  operators must ensure no additional active role enables it. Command and
+  network recording remains enabled. Denying an already-issued request does
+  not revoke its certificate or disconnect its SSH connection early; it remains
+  valid only until its original expiry.
+
+The deployment has one root cluster. Requests through a leaf cluster are
+rejected. The `ssh-access-watcher` rejects `root`, selected deployment service
+accounts, and malformed or unsafe `vs-user` labels, so it cannot add root to
+the shared `ssh-access` role. It is not a complete Linux service-account
+detector: dynamically named service accounts remain a residual risk and need
+operator review before roles are applied.
+
+This is a server-only rollout: existing stock 18.10 VS nodes using the old
+installer labels (`vs-id`, `vs-user`, and `env`) work unchanged. Do **not**
+rerun `deploy/vs/setup.sh` or add a node label. Reapply
+`deploy/server/roles/rent-a-root.yaml`, then rebuild and restart the server
+deployment so the SSH certificate change is active.
+
+If activation fails, refresh the request status and complete a fresh MFA prompt;
+if the approval or certificate has expired, use **End root access** (or sign in
+again normally) and submit a new request. Creation emits an access-request
+create event; approval and denial through this endpoint emit access-request
+update events. Renewal has no separate use event; subsequent SSH events carry
+the active request ID. See the [Rent-a-Root operator guide](../../docs/pages/identity-governance/access-requests/rent-a-root.mdx)
+for the full lifecycle and source-build release requirements.
 
 ## Automation: ssh-access-watcher
 

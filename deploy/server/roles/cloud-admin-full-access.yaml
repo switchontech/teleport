@@ -10,19 +10,24 @@ spec:
     # customer: standard shared VS login
     logins:
       - customer
-      - '{{internal.logins}}'
     node_labels:
       '*': '*'
     app_labels:
       '*': '*'
+    request:
+      search_as_roles:
+        - rent-a-root
+      max_duration: 1h
+      reason:
+        mode: required
+      annotations:
+        switchon.io/access-workflow:
+          - rent-a-root
     rules:
       - resources: [node, app]
         verbs: [list, read, create, update, delete]
       - resources: [session, event]
         verbs: [list, read]
-  deny:
-    logins:
-      - root
   options:
     max_session_ttl: 12h0m0s
     ssh_file_copy: true

@@ -9088,6 +9088,7 @@ func createProxy(ctx context.Context, t *testing.T, proxyID string, node *regula
 		ClusterName:      clustername,
 		AccessPoint:      authServer.Auth(),
 		ScopedRoleReader: authServer.Auth().ScopedRoleReader(),
+		MFAAuthenticator: authServer.Auth(),
 		LockWatcher:      proxyLockWatcher,
 	}
 

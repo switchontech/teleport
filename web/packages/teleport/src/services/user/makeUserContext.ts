@@ -25,6 +25,8 @@ export default function makeUserContext(json: any): UserContext {
   const username = json.userName;
   const authType = json.authType;
   const accessRequestId = json.accessRequestId;
+  const canRequestRootAccess = json.canRequestRootAccess;
+  const canUseRootWithoutRequest = json.canUseRootWithoutRequest;
 
   const cluster = makeCluster(json.cluster);
   const acl = makeAcl(json.userAcl);
@@ -42,6 +44,12 @@ export default function makeUserContext(json: any): UserContext {
     accessStrategy,
     accessCapabilities,
     accessRequestId,
+    ...(typeof canRequestRootAccess === 'boolean' && {
+      canRequestRootAccess,
+    }),
+    ...(typeof canUseRootWithoutRequest === 'boolean' && {
+      canUseRootWithoutRequest,
+    }),
     allowedSearchAsRoles,
     passwordState,
   };

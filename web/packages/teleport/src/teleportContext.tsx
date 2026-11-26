@@ -193,6 +193,10 @@ class TeleportContext implements types.Context {
       nodes: userContext.getNodeAccess().list,
       activeSessions: userContext.getActiveSessionsAccess().list,
       accessRequests: hasAccessRequestsAccess(),
+      rootAccessRequests:
+        userContext.getAccessRequestAccess().list &&
+        userContext.getAccessRequestAccess().read &&
+        userContext.getAccessRequestAccess().edit,
       newAccessRequest: userContext.getAccessRequestAccess().create,
       downloadCenter: userContext.hasDownloadCenterListAccess(),
       supportLink: userContext.hasSupportPageLinkAccess(),
@@ -264,6 +268,7 @@ export const disabledFeatureFlags: types.FeatureFlags = {
   createTokens: false,
   listTokens: false,
   accessRequests: false,
+  rootAccessRequests: false,
   downloadCenter: false,
   supportLink: false,
   discover: false,

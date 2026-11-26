@@ -16,19 +16,25 @@ package local
 
 import (
 	"context"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/gravitational/trace"
+	"github.com/jonboulle/clockwork"
 	"github.com/stretchr/testify/require"
 
+	"github.com/gravitational/teleport"
 	"github.com/gravitational/teleport/api/client/proto"
 	"github.com/gravitational/teleport/api/types"
 	"github.com/gravitational/teleport/api/utils/clientutils"
 	"github.com/gravitational/teleport/lib/backend"
 	"github.com/gravitational/teleport/lib/backend/memory"
 	"github.com/gravitational/teleport/lib/itertools/stream"
+	"github.com/gravitational/teleport/lib/modules"
+	"github.com/gravitational/teleport/lib/modules/modulestest"
 	"github.com/gravitational/teleport/lib/services"
 )
 
@@ -93,6 +99,325 @@ func Test_DynamicAccessService_range_boundary(t *testing.T) {
 	synctest.Test(t, syncTest_DynamicAccessService_range_boundary)
 }
 
+func TestRentARootPendingExpiry(t *testing.T) {
+	created := time.Date(2026, time.November, 25, 12, 0, 0, 0, time.FixedZone("IST", 5*60*60+30*60))
+	require.Equal(t, created.UTC().Add(time.Hour), teleport.RentARootPendingExpiry(created))
+}
+
+func Test_DynamicAccessService_RentARootApprovalStartsAccessTimer(t *testing.T) {
+	ctx := t.Context()
+	created := time.Date(2026, time.November, 25, 12, 0, 0, 0, time.UTC)
+	clock := clockwork.NewFakeClockAt(created)
+	service := setupDynamicAccessServiceWithClock(t, clock)
+	req := createRentARootAccessRequest(t, service, created, []string{teleport.RentARootAccessRequestRole}, rentARootAnnotations())
+
+	clock.Advance(40 * time.Minute)
+	approved, err := service.SetAccessRequestState(ctx, types.AccessRequestUpdate{
+		RequestID: req.GetName(),
+		State:     types.RequestState_APPROVED,
+	})
+	require.NoError(t, err)
+	require.Equal(t, clock.Now(), *approved.GetAssumeStartTime())
+	require.Equal(t, clock.Now().Add(teleport.RentARootAccessDuration), approved.GetAccessExpiry())
+	require.Equal(t, approved.GetAccessExpiry(), approved.Expiry())
+}
+
+func Test_DynamicAccessService_RentARootApprovalDoesNotExtendAccess(t *testing.T) {
+	ctx := t.Context()
+	created := time.Date(2026, time.November, 25, 12, 0, 0, 0, time.UTC)
+	clock := clockwork.NewFakeClockAt(created)
+	service := setupDynamicAccessServiceWithClock(t, clock)
+	req := createRentARootAccessRequest(t, service, created, []string{teleport.RentARootAccessRequestRole}, rentARootAnnotations())
+
+	clock.Advance(40 * time.Minute)
+	first, err := service.SetAccessRequestState(ctx, types.AccessRequestUpdate{RequestID: req.GetName(), State: types.RequestState_APPROVED})
+	require.NoError(t, err)
+
+	clock.Advance(10 * time.Minute)
+	_, err = service.SetAccessRequestState(ctx, types.AccessRequestUpdate{RequestID: req.GetName(), State: types.RequestState_PENDING})
+	require.Error(t, err)
+
+	clock.Advance(40 * time.Minute)
+	second, err := service.SetAccessRequestState(ctx, types.AccessRequestUpdate{RequestID: req.GetName(), State: types.RequestState_APPROVED})
+	require.NoError(t, err)
+	require.Equal(t, first.GetAccessExpiry(), second.GetAccessExpiry())
+	require.Equal(t, first.Expiry(), second.Expiry())
+	require.Equal(t, first.GetAssumeStartTime(), second.GetAssumeStartTime())
+}
+
+func Test_DynamicAccessService_RentARootDenialDoesNotExtendExpiry(t *testing.T) {
+	ctx := t.Context()
+	created := time.Date(2026, time.November, 25, 12, 0, 0, 0, time.UTC)
+	clock := clockwork.NewFakeClockAt(created)
+	service := setupDynamicAccessServiceWithClock(t, clock)
+	req := createRentARootAccessRequest(t, service, created, []string{teleport.RentARootAccessRequestRole}, rentARootAnnotations())
+
+	clock.Advance(40 * time.Minute)
+	approved, err := service.SetAccessRequestState(ctx, types.AccessRequestUpdate{RequestID: req.GetName(), State: types.RequestState_APPROVED})
+	require.NoError(t, err)
+
+	clock.Advance(10 * time.Minute)
+	denied, err := service.SetAccessRequestState(ctx, types.AccessRequestUpdate{RequestID: req.GetName(), State: types.RequestState_DENIED})
+	require.NoError(t, err)
+	require.Equal(t, approved.GetAccessExpiry(), denied.GetAccessExpiry())
+	require.Equal(t, approved.Expiry(), denied.Expiry())
+	require.Equal(t, types.RequestState_DENIED, denied.GetState())
+
+	clock.Advance(10 * time.Minute)
+	deniedAgain, err := service.SetAccessRequestState(ctx, types.AccessRequestUpdate{RequestID: req.GetName(), State: types.RequestState_DENIED})
+	require.NoError(t, err)
+	require.Equal(t, denied.GetAccessExpiry(), deniedAgain.GetAccessExpiry())
+	require.Equal(t, denied.Expiry(), deniedAgain.Expiry())
+}
+
+func Test_DynamicAccessService_RentARootClaimIsAtomic(t *testing.T) {
+	ctx := t.Context()
+	created := time.Date(2026, time.November, 25, 12, 0, 0, 0, time.UTC)
+	clock := clockwork.NewFakeClockAt(created)
+	service := setupDynamicAccessServiceWithClock(t, clock)
+
+	requests := []types.AccessRequest{
+		newScopedRentARootAccessRequest(t, "alice", "cluster", "node-1", created),
+		newScopedRentARootAccessRequest(t, "alice", "cluster", "node-1", created),
+	}
+	start := make(chan struct{})
+	errs := make(chan error, len(requests))
+	var wg sync.WaitGroup
+	for _, request := range requests {
+		request := request
+		wg.Go(func() {
+			<-start
+			_, err := service.CreateAccessRequestV2(ctx, request)
+			errs <- err
+		})
+	}
+	close(start)
+	wg.Wait()
+	close(errs)
+
+	var success, duplicate int
+	for err := range errs {
+		if err == nil {
+			success++
+		} else {
+			require.True(t, trace.IsAlreadyExists(err), "unexpected error: %v", err)
+			duplicate++
+		}
+	}
+	require.Equal(t, 1, success)
+	require.Equal(t, 1, duplicate)
+
+	stored, err := service.GetAccessRequests(ctx, types.AccessRequestFilter{User: "alice"})
+	require.NoError(t, err)
+	require.Len(t, stored, 1)
+	require.Equal(t, created.Add(teleport.RentARootPendingDuration), stored[0].Expiry())
+	require.Equal(t, stored[0].Expiry(), stored[0].GetAccessExpiry())
+}
+
+func Test_DynamicAccessService_RentARootSpecialCasesAreOSSGated(t *testing.T) {
+	for _, buildType := range []string{modules.BuildOSS, modules.BuildCommunity, modules.BuildEnterprise, "unknown"} {
+		t.Run(buildType, func(t *testing.T) {
+			modulestest.SetTestModules(t, modulestest.Modules{TestBuildType: buildType})
+			ctx := t.Context()
+			created := time.Date(2026, time.November, 25, 12, 0, 0, 0, time.UTC)
+			clock := clockwork.NewFakeClockAt(created)
+			service := setupDynamicAccessServiceWithClock(t, clock)
+
+			first := newScopedRentARootAccessRequest(t, "alice", "cluster", "node-1", created)
+			_, _, claimed := rentARootClaim(first)
+			require.Equal(t, buildType == modules.BuildOSS, claimed)
+			_, err := service.CreateAccessRequestV2(ctx, first)
+			require.NoError(t, err)
+
+			second := newScopedRentARootAccessRequest(t, "alice", "cluster", "node-1", created)
+			_, err = service.CreateAccessRequestV2(ctx, second)
+			if buildType == modules.BuildOSS {
+				require.ErrorIs(t, err, trace.AlreadyExists("active root access request already exists"))
+			} else {
+				require.NoError(t, err)
+			}
+
+			clock.Advance(40 * time.Minute)
+			approved, err := service.SetAccessRequestState(ctx, types.AccessRequestUpdate{
+				RequestID: first.GetName(),
+				State:     types.RequestState_APPROVED,
+			})
+			require.NoError(t, err)
+			if buildType == modules.BuildOSS {
+				require.Equal(t, clock.Now().Add(teleport.RentARootAccessDuration), approved.GetAccessExpiry())
+				require.Equal(t, clock.Now(), *approved.GetAssumeStartTime())
+			} else {
+				require.Equal(t, created.Add(teleport.RentARootPendingDuration), approved.GetAccessExpiry())
+				require.Nil(t, approved.GetAssumeStartTime())
+			}
+		})
+	}
+}
+
+func Test_DynamicAccessService_RentARootClaimLifecycle(t *testing.T) {
+	ctx := t.Context()
+	created := time.Date(2026, time.November, 25, 12, 0, 0, 0, time.UTC)
+	clock := clockwork.NewFakeClockAt(created)
+	service := setupDynamicAccessServiceWithClock(t, clock)
+
+	first := newScopedRentARootAccessRequest(t, "alice", "cluster", "node-1", created)
+	_, err := service.CreateAccessRequestV2(ctx, first)
+	require.NoError(t, err)
+
+	differentNode := newScopedRentARootAccessRequest(t, "alice", "cluster", "node-2", created)
+	_, err = service.CreateAccessRequestV2(ctx, differentNode)
+	require.NoError(t, err)
+
+	_, err = service.SetAccessRequestState(ctx, types.AccessRequestUpdate{RequestID: first.GetName(), State: types.RequestState_DENIED})
+	require.NoError(t, err)
+	freshAfterDenial := newScopedRentARootAccessRequest(t, "alice", "cluster", "node-1", created)
+	_, err = service.CreateAccessRequestV2(ctx, freshAfterDenial)
+	require.NoError(t, err)
+	require.NotEqual(t, first.GetName(), freshAfterDenial.GetName())
+
+	clock.Advance(teleport.RentARootPendingDuration)
+	freshAfterExpiry := newScopedRentARootAccessRequest(t, "alice", "cluster", "node-2", clock.Now())
+	_, err = service.CreateAccessRequestV2(ctx, freshAfterExpiry)
+	require.NoError(t, err)
+	require.NotEqual(t, differentNode.GetName(), freshAfterExpiry.GetName())
+}
+
+func Test_DynamicAccessService_RentARootApprovalThenDenialWins(t *testing.T) {
+	ctx := t.Context()
+	created := time.Date(2026, time.November, 25, 12, 0, 0, 0, time.UTC)
+	clock := clockwork.NewFakeClockAt(created)
+	service := setupDynamicAccessServiceWithClock(t, clock)
+
+	request := newScopedRentARootAccessRequest(t, "alice", "cluster", "node-1", created)
+	_, err := service.CreateAccessRequestV2(ctx, request)
+	require.NoError(t, err)
+	_, err = service.SetAccessRequestState(ctx, types.AccessRequestUpdate{RequestID: request.GetName(), State: types.RequestState_APPROVED})
+	require.NoError(t, err)
+	denied, err := service.SetAccessRequestState(ctx, types.AccessRequestUpdate{RequestID: request.GetName(), State: types.RequestState_DENIED})
+	require.NoError(t, err)
+	require.True(t, denied.GetState().IsDenied())
+
+	_, err = service.SetAccessRequestState(ctx, types.AccessRequestUpdate{RequestID: request.GetName(), State: types.RequestState_APPROVED})
+	require.Error(t, err)
+}
+
+func Test_DynamicAccessService_RentARootRejectsAssumeStartTimeChange(t *testing.T) {
+	ctx := t.Context()
+	created := time.Date(2026, time.November, 25, 12, 0, 0, 0, time.UTC)
+	clock := clockwork.NewFakeClockAt(created)
+	service := setupDynamicAccessServiceWithClock(t, clock)
+	req := createRentARootAccessRequest(t, service, created, []string{teleport.RentARootAccessRequestRole}, rentARootAnnotations())
+
+	clock.Advance(40 * time.Minute)
+	approved, err := service.SetAccessRequestState(ctx, types.AccessRequestUpdate{RequestID: req.GetName(), State: types.RequestState_APPROVED})
+	require.NoError(t, err)
+	changedStart := approved.GetAssumeStartTime().Add(time.Minute)
+	_, err = service.SetAccessRequestState(ctx, types.AccessRequestUpdate{
+		RequestID:       req.GetName(),
+		State:           types.RequestState_APPROVED,
+		AssumeStartTime: &changedStart,
+	})
+	require.Error(t, err)
+	require.Equal(t, approved.GetAssumeStartTime(), mustGetAccessRequest(t, service, req.GetName()).GetAssumeStartTime())
+}
+
+func Test_DynamicAccessService_RentARootConcurrentApprovalDoesNotExtendAccess(t *testing.T) {
+	ctx := t.Context()
+	created := time.Date(2026, time.November, 25, 12, 0, 0, 0, time.UTC)
+	clock := clockwork.NewFakeClockAt(created)
+	service := setupDynamicAccessServiceWithClock(t, clock)
+	req := createRentARootAccessRequest(t, service, created, []string{teleport.RentARootAccessRequestRole}, rentARootAnnotations())
+	clock.Advance(40 * time.Minute)
+
+	results := make(chan types.AccessRequest, 2)
+	errs := make(chan error, 2)
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for range 2 {
+		wg.Go(func() {
+			<-start
+			approved, err := service.SetAccessRequestState(ctx, types.AccessRequestUpdate{RequestID: req.GetName(), State: types.RequestState_APPROVED})
+			if err != nil {
+				errs <- err
+				return
+			}
+			results <- approved
+		})
+	}
+	close(start)
+	wg.Wait()
+	close(results)
+	close(errs)
+	require.Empty(t, errs)
+	require.Len(t, results, 2)
+	for approved := range results {
+		require.Equal(t, clock.Now().Add(teleport.RentARootAccessDuration), approved.GetAccessExpiry())
+		require.Equal(t, approved.GetAccessExpiry(), approved.Expiry())
+	}
+}
+
+func Test_DynamicAccessService_RentARootRejectsExpiredResolution(t *testing.T) {
+	for _, state := range []types.RequestState{types.RequestState_APPROVED, types.RequestState_DENIED} {
+		t.Run(state.String(), func(t *testing.T) {
+			ctx := t.Context()
+			created := time.Date(2026, time.November, 25, 12, 0, 0, 0, time.UTC)
+			clock := clockwork.NewFakeClockAt(created)
+			service := setupDynamicAccessServiceWithClock(t, clock)
+			req := createRentARootAccessRequest(t, service, created, []string{teleport.RentARootAccessRequestRole}, rentARootAnnotations())
+
+			clock.Advance(teleport.RentARootPendingDuration)
+			_, err := service.SetAccessRequestState(ctx, types.AccessRequestUpdate{RequestID: req.GetName(), State: state})
+			require.Error(t, err)
+			require.Equal(t, types.RequestState_PENDING, mustGetAccessRequest(t, service, req.GetName()).GetState())
+		})
+	}
+}
+
+func Test_DynamicAccessService_NonRentARootRequestsKeepExistingApprovalExpiry(t *testing.T) {
+	created := time.Date(2026, time.November, 25, 12, 0, 0, 0, time.UTC)
+	tests := []struct {
+		name        string
+		roles       []string
+		annotations map[string][]string
+	}{
+		{name: "generic", roles: []string{"test_role_1"}},
+		{name: "wrong marker", roles: []string{teleport.RentARootAccessRequestRole}, annotations: map[string][]string{teleport.RentARootAccessWorkflowAnnotationKey: {"other"}}},
+		{name: "wrong role", roles: []string{"other"}, annotations: rentARootAnnotations()},
+		{name: "multiple roles", roles: []string{teleport.RentARootAccessRequestRole, "other"}, annotations: rentARootAnnotations()},
+		{name: "extra annotation", roles: []string{teleport.RentARootAccessRequestRole}, annotations: map[string][]string{teleport.RentARootAccessWorkflowAnnotationKey: {teleport.RentARootAccessWorkflowAnnotationValue}, "other": {"value"}}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := t.Context()
+			clock := clockwork.NewFakeClockAt(created)
+			service := setupDynamicAccessServiceWithClock(t, clock)
+			req := createRentARootAccessRequest(t, service, created, tt.roles, tt.annotations)
+
+			clock.Advance(40 * time.Minute)
+			approved, err := service.SetAccessRequestState(ctx, types.AccessRequestUpdate{RequestID: req.GetName(), State: types.RequestState_APPROVED})
+			require.NoError(t, err)
+			require.Equal(t, teleport.RentARootPendingExpiry(created), approved.GetAccessExpiry())
+			require.Equal(t, teleport.RentARootPendingExpiry(created), approved.Expiry())
+			require.Nil(t, approved.GetAssumeStartTime())
+		})
+	}
+}
+
+func Test_DynamicAccessService_GenericRequestCanReturnToPending(t *testing.T) {
+	ctx := t.Context()
+	created := time.Date(2026, time.November, 25, 12, 0, 0, 0, time.UTC)
+	clock := clockwork.NewFakeClockAt(created)
+	service := setupDynamicAccessServiceWithClock(t, clock)
+	req := createRentARootAccessRequest(t, service, created, []string{"test_role_1"}, nil)
+
+	approved, err := service.SetAccessRequestState(ctx, types.AccessRequestUpdate{RequestID: req.GetName(), State: types.RequestState_APPROVED})
+	require.NoError(t, err)
+	pending, err := service.SetAccessRequestState(ctx, types.AccessRequestUpdate{RequestID: req.GetName(), State: types.RequestState_PENDING})
+	require.NoError(t, err)
+	require.Equal(t, types.RequestState_PENDING, pending.GetState())
+	require.Equal(t, approved.GetAccessExpiry(), pending.GetAccessExpiry())
+}
+
 func syncTest_DynamicAccessService_range_boundary(t *testing.T) {
 	ctx := t.Context()
 	service, _ := setupDynamicAccessService(t)
@@ -122,15 +447,68 @@ func syncTest_DynamicAccessService_range_boundary(t *testing.T) {
 }
 
 func setupDynamicAccessService(t *testing.T) (*DynamicAccessService, *memory.Memory) {
+	return setupDynamicAccessServiceWithBackend(t, nil)
+}
+
+func setupDynamicAccessServiceWithClock(t *testing.T, clock clockwork.Clock) *DynamicAccessService {
+	service, _ := setupDynamicAccessServiceWithBackend(t, clock)
+	return service
+}
+
+func setupDynamicAccessServiceWithBackend(t *testing.T, clock clockwork.Clock) (*DynamicAccessService, *memory.Memory) {
 	t.Helper()
 	ctx := t.Context()
 
 	mem, err := memory.New(memory.Config{
 		Context: ctx,
+		Clock:   clock,
 	})
 	require.NoError(t, err)
 
 	return NewDynamicAccessService(backend.NewSanitizer(mem)), mem
+}
+
+func createRentARootAccessRequest(t *testing.T, service *DynamicAccessService, created time.Time, roles []string, annotations map[string][]string) types.AccessRequest {
+	t.Helper()
+	req, err := types.NewAccessRequest(uuid.NewString(), "alice", roles...)
+	require.NoError(t, err)
+	req.SetCreationTime(created)
+	req.SetSystemAnnotations(annotations)
+	req.SetAccessExpiry(teleport.RentARootPendingExpiry(created))
+	req.SetExpiry(teleport.RentARootPendingExpiry(created))
+	createdRequest, err := service.CreateAccessRequestV2(t.Context(), req)
+	require.NoError(t, err)
+	return createdRequest
+}
+
+func newScopedRentARootAccessRequest(t *testing.T, user, clusterName, nodeName string, created time.Time) types.AccessRequest {
+	t.Helper()
+	req, err := services.NewAccessRequestWithResources(user, []string{teleport.RentARootAccessRequestRole}, []types.ResourceAccessID{{
+		Id: types.ResourceID{
+			ClusterName: clusterName,
+			Kind:        types.KindNode,
+			Name:        nodeName,
+		},
+	}})
+	require.NoError(t, err)
+	req.SetCreationTime(created)
+	req.SetSystemAnnotations(rentARootAnnotations())
+	req.SetAccessExpiry(created.Add(teleport.RentARootPendingDuration))
+	req.SetExpiry(created.Add(teleport.RentARootPendingDuration))
+	return req
+}
+
+func rentARootAnnotations() map[string][]string {
+	return map[string][]string{
+		teleport.RentARootAccessWorkflowAnnotationKey: {teleport.RentARootAccessWorkflowAnnotationValue},
+	}
+}
+
+func mustGetAccessRequest(t *testing.T, service *DynamicAccessService, name string) types.AccessRequest {
+	t.Helper()
+	req, err := service.GetAccessRequest(t.Context(), name)
+	require.NoError(t, err)
+	return req
 }
 
 func newAccessRequestWithExpiry(t *testing.T, expiry time.Time) types.AccessRequest {

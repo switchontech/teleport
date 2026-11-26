@@ -52,6 +52,7 @@ export enum NavTitle {
   Databases = 'Databases',
   Desktops = 'Desktops',
   AccessRequests = 'Access Requests',
+  RootAccessRequests = 'Requests',
   ActiveSessions = 'Active Sessions',
   Resources = 'Resources',
 
@@ -199,6 +200,7 @@ export interface FeatureFlags {
   nodes: boolean;
   activeSessions: boolean;
   accessRequests: boolean;
+  rootAccessRequests: boolean;
   newAccessRequest: boolean;
   downloadCenter: boolean;
   supportLink: boolean;

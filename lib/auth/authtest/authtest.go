@@ -536,6 +536,7 @@ func NewAuthServer(cfg AuthServerConfig) (*AuthServer, error) {
 		AccessPoint:         srv.AuthServer,
 		ReadOnlyAccessPoint: srv.AuthServer.ReadOnlyCache,
 		ScopedRoleReader:    srv.AuthServer.ScopedAccessCache,
+		MFAAuthenticator:    srv.AuthServer,
 		LockWatcher:         srv.LockWatcher,
 		ScopesFeatures:      cfg.ScopesFeatures,
 		// AuthServer does explicit device authorization checks.

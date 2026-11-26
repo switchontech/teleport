@@ -1,0 +1,23 @@
+kind: role
+version: v7
+metadata:
+  name: rent-a-root
+  description: >-
+    Temporary root SSH access granted only through the guarded root-access
+    request workflow.
+spec:
+  allow:
+    logins:
+      - root
+    node_labels:
+      '*': '*'
+  options:
+    max_session_ttl: 1h
+    disconnect_expired_cert: true
+    ssh_file_copy: true
+    forward_agent: false
+    enhanced_recording:
+      - command
+      - network
+    record_session:
+      default: best_effort

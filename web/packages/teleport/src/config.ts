@@ -181,6 +181,7 @@ const cfg = {
     root: '/web',
     discover: '/web/discover',
     accessRequest: '/web/accessrequest',
+    rootRequests: '/web/root-requests',
     apps: '/web/cluster/:clusterId/apps',
     appLauncher: '/web/launch/:fqdn/:clusterId?/:publicAddr?/:arn?',
     support: '/web/support',
@@ -297,6 +298,11 @@ const cfg = {
     resetPasswordTokenPath: '/v1/webapi/users/password/token',
     webSessionPath: '/v1/webapi/sessions/web',
     userContextPath: '/v1/webapi/sites/:clusterId/context',
+    rentARootRequestsPath: '/v1/webapi/sites/:clusterId/rent-a-root/requests',
+    rentARootMyRequestsPath:
+      '/v1/webapi/sites/:clusterId/rent-a-root/requests/mine',
+    rentARootRequestActionPath:
+      '/v1/webapi/sites/:clusterId/rent-a-root/requests/:requestId/:action',
     userStatusPath: '/v1/webapi/user/status',
     passwordTokenPath: '/v1/webapi/users/password/token/:tokenId?',
     changeUserPasswordPath: '/v1/webapi/users/password',
@@ -1153,6 +1159,30 @@ const cfg = {
   getUserContextUrl() {
     const clusterId = cfg.proxyCluster;
     return generatePath(cfg.api.userContextPath, { clusterId });
+  },
+
+  getRentARootRequestsUrl(clusterId: string) {
+    return generatePath(cfg.api.rentARootRequestsPath, { clusterId });
+  },
+
+  getRentARootMyRequestsUrl(clusterId: string) {
+    return generatePath(cfg.api.rentARootMyRequestsPath, { clusterId });
+  },
+
+  getRentARootRequestActionUrl(
+    clusterId: string,
+    requestId: string,
+    action: 'approve' | 'deny'
+  ) {
+    return generatePath(cfg.api.rentARootRequestActionPath, {
+      clusterId,
+      requestId,
+      action,
+    });
+  },
+
+  getRentARootRequestsRoute() {
+    return cfg.routes.rootRequests;
   },
 
   getUserResetTokenRoute(tokenId = '', invite = true) {

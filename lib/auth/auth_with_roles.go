@@ -3712,6 +3712,17 @@ func (a *ScopedServerWithRoles) desiredAccessInfoForUser(ctx context.Context, re
 		// Merge requested roles from all access requests.
 		accessInfo.Roles = append(accessInfo.Roles, accessRequest.GetRoles()...)
 
+		_, rentARoot, err := rentARootNodeResource(accessRequest)
+		if err != nil {
+			return nil, trace.Wrap(err)
+		}
+		if rentARoot {
+			if len(accessInfo.AllowedResourceAccessIDs) > 0 {
+				return nil, trace.BadParameter("cannot combine root access with a resource access request")
+			}
+			continue
+		}
+
 		// Make sure only 1 access request includes resource restrictions. There
 		// is not a logical way to merge resource access requests, e.g. if a
 		// user requested "node1" with role "user" and "node2" with role "admin".
@@ -5441,7 +5452,8 @@ func checkRoleFeatureSupport(role types.Role) error {
 	case !features.AdvancedAccessWorkflows && !allowRev.IsZero():
 		return trace.AccessDenied(
 			"role field allow.review_requests is only available in enterprise subscriptions")
-	case modules.GetModules().BuildType() != modules.BuildEnterprise && len(allowReq.SearchAsRoles) != 0:
+	case modules.GetModules().BuildType() != modules.BuildEnterprise && len(allowReq.SearchAsRoles) != 0 &&
+		!(modules.GetModules().BuildType() == modules.BuildOSS && services.IsRentARootAccessRequestConditions(allowReq)):
 		return trace.AccessDenied(
 			"role field allow.search_as_roles is only available in enterprise subscriptions")
 	default:

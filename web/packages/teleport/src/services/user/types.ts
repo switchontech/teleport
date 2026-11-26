@@ -46,6 +46,10 @@ export interface UserContext {
    * obtained for the current session.
    */
   accessRequestId?: string;
+  /** Whether the server allows this user to request temporary root SSH access. */
+  canRequestRootAccess?: boolean;
+  /** Whether permanent roles grant root without a temporary request. */
+  canUseRootWithoutRequest?: boolean;
   allowedSearchAsRoles: string[];
   /** Indicates whether the user has a password set. */
   passwordState: PasswordState;
