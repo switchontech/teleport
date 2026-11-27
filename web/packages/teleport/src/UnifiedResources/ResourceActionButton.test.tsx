@@ -113,7 +113,7 @@ test('node hides root access request without the server capability', () => {
   renderNode({ canRequestRootAccess: false });
 
   expect(
-    screen.queryByRole('button', { name: 'Request root access' })
+    screen.queryByRole('button', { name: 'Request root' })
   ).not.toBeInTheDocument();
 });
 
@@ -121,7 +121,7 @@ test('node hides root access request for requestable nodes', () => {
   renderNode({ canRequestRootAccess: true, requiresRequest: true });
 
   expect(
-    screen.queryByRole('button', { name: 'Request root access' })
+    screen.queryByRole('button', { name: 'Request root' })
   ).not.toBeInTheDocument();
 });
 
@@ -129,7 +129,7 @@ test('node passes the selected node to the root access dialog', async () => {
   const user = userEvent.setup();
   renderNode({ canRequestRootAccess: true });
 
-  await user.click(screen.getByRole('button', { name: 'Request root access' }));
+  await user.click(screen.getByRole('button', { name: 'Request root' }));
 
   expect(screen.getByText('Dialog for server-one')).toBeInTheDocument();
 });
@@ -168,7 +168,7 @@ test('activation requires an explicit click to open root SSH', async () => {
   const ctx = renderNode({ canRequestRootAccess: true });
   jest.mocked(websession.renewSession).mockResolvedValue(new Date());
 
-  await user.click(screen.getByRole('button', { name: 'Request root access' }));
+  await user.click(screen.getByRole('button', { name: 'Request root' }));
   await user.click(
     screen.getByRole('button', { name: 'Activate root access' })
   );
@@ -196,12 +196,12 @@ test('an active generic access request only opens the root status dialog', async
   renderNode({ accessRequestId: 'unrelated-request' });
 
   expect(
-    screen.getByRole('button', { name: 'Root access' })
+    screen.getByRole('button', { name: 'Request root' })
   ).toBeInTheDocument();
   expect(
     screen.queryByRole('button', { name: 'End root access' })
   ).not.toBeInTheDocument();
-  await user.click(screen.getByRole('button', { name: 'Root access' }));
+  await user.click(screen.getByRole('button', { name: 'Request root' }));
 
   expect(screen.getByText('Dialog for server-one')).toBeInTheDocument();
 });

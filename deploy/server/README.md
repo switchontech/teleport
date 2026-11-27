@@ -212,8 +212,11 @@ instructions.
   combination disables agent forwarding; Teleport OR-combines that option, so
   operators must ensure no additional active role enables it. Command and
   network recording remains enabled. Denying an already-issued request does
-  not revoke its certificate or disconnect its SSH connection early; it remains
-  valid only until its original expiry.
+  not alter the issued certificate, but it creates an access-request lock that
+  disconnects SSH/SCP/SFTP connections using that approval. The lock expires
+  with the original one-hour access window and does not affect ordinary SSH
+  sessions, the browser session, or later requests, which use different request
+  IDs.
 
 The deployment has one root cluster. Requests through a leaf cluster are
 rejected. The `ssh-access-watcher` rejects `root`, selected deployment service

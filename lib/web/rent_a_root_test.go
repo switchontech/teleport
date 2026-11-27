@@ -396,6 +396,7 @@ func TestRentARootActivationRenewsScopedSession(t *testing.T) {
 	require.Equal(t, approved[0].GetAccessExpiry(), tlsCert.NotAfter)
 	tlsIdentity, err := tlsca.FromSubject(tlsCert.Subject, tlsCert.NotAfter)
 	require.NoError(t, err)
+	require.ElementsMatch(t, []string{created.ID}, tlsIdentity.ActiveRequests)
 	require.Empty(t, tlsIdentity.AllowedResourceAccessIDs)
 	sshAccessInfo := services.AccessInfoFromLocalSSHIdentity(sshIdentity)
 	sshChecker, err := services.NewAccessChecker(sshAccessInfo, env.server.ClusterName(), env.server.Auth())
@@ -535,9 +536,13 @@ func TestRentARootReviewerHandlersAuthorizeAndRequireMFA(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, stored, 1)
 	require.True(t, stored[0].GetState().IsApproved())
+	locks, err := env.server.Auth().GetLocks(ctx, false, types.LockTarget{AccessRequest: crossUserRequest.GetName()})
+	require.NoError(t, err)
+	require.Empty(t, locks)
 
 	// A fresh header can deny a still-current approved request; this is the
-	// backend denial-wins transition the reviewer UI exposes.
+	// backend denial-wins transition the reviewer UI exposes. The matching
+	// access-request lock terminates SSH connections using its certificate.
 	denyEndpoint := reviewer.clt.Endpoint("webapi", "sites", env.server.ClusterName(), "rent-a-root", "requests", crossUserRequest.GetName(), "deny")
 	response, err = postRentARootReview(ctx, reviewer, denyEndpoint, rentARootAdminActionHeader(t, ctx, reviewer, device))
 	require.NoError(t, err)
@@ -546,6 +551,12 @@ func TestRentARootReviewerHandlersAuthorizeAndRequireMFA(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, stored, 1)
 	require.True(t, stored[0].GetState().IsDenied())
+	locks, err = env.server.Auth().GetLocks(ctx, true, types.LockTarget{AccessRequest: crossUserRequest.GetName()})
+	require.NoError(t, err)
+	require.Len(t, locks, 1)
+	require.Equal(t, types.LockTarget{AccessRequest: crossUserRequest.GetName()}, locks[0].Target())
+	require.Equal(t, stored[0].GetAccessExpiry(), *locks[0].LockExpiry())
+	require.Equal(t, stored[0].GetAccessExpiry(), locks[0].Expiry())
 
 	selfRequest := newRentARootRequestForUser(t, reviewer.user, env.server.ClusterName(), nodes[0].GetName())
 	selfRequest.SetExpiry(now.Add(time.Hour))

@@ -54,7 +54,7 @@ record: denial wins, and it cannot be approved again.
 | --- | --- | --- |
 | Pending | One hour from creation | Review or let it expire. An expired pending request cannot be approved. |
 | Approved | One hour from the first approval | The requester selects **Activate root access**. This renews the browser session without logging out; start a new SSH connection as `root`. |
-| Denied | Until the original workflow record expires | The requester can submit a fresh request for the node, unless this request already activated the current browser session; use **End root access** or wait for expiry first. |
+| Denied | Until the original workflow record expires | Active SSH/SCP/SFTP connections using this approval are disconnected. The requester can submit a fresh request for the node, unless this request is still the current activated browser session; use **End root access** or wait for expiry first. |
 | Ended or expired | Root certificate expiry | Select **End root access** to switch the browser session back to normal roles. If it has already expired, reauthenticate normally and make a fresh request if needed. |
 
 The internal root role uses only stock role syntax and permits root generally
@@ -78,10 +78,12 @@ dedicated endpoint and emit access-request update events, not a separate review
 event. Session renewal emits no separate use event; subsequent SSH events carry
 the active request ID.
 
-Denial does not revoke a root certificate that was already issued and does not
-disconnect an existing SSH connection. Revocation was intentionally not
-implemented: the connection remains valid only until its original certificate
-expiry.
+Denial creates a Teleport lock for the unique access-request ID carried by the
+elevated SSH certificate. Nodes receive that lock through their existing lock
+watcher and disconnect active SSH/SCP/SFTP connections created from the
+approval. The lock expires at the approval's original access expiry. It does
+not affect the user's browser session, ordinary SSH sessions, or a later root
+request, because those certificates do not carry the revoked request ID.
 
 ## Cluster boundary and recovery
 

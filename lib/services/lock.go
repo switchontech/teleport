@@ -20,9 +20,11 @@ package services
 
 import (
 	"fmt"
+	"slices"
 
 	"github.com/gravitational/trace"
 
+	"github.com/gravitational/teleport"
 	"github.com/gravitational/teleport/api/types"
 	apiutils "github.com/gravitational/teleport/api/utils"
 	"github.com/gravitational/teleport/lib/sshca"
@@ -99,7 +101,11 @@ func LockTargetsFromTLSIdentity(id tlsca.Identity) []types.LockTarget {
 	if id.BotInstanceID != "" {
 		lockTargets = append(lockTargets, types.LockTarget{BotInstanceID: id.BotInstanceID})
 	}
-	lockTargets = append(lockTargets, AccessRequestsToLockTargets(id.ActiveRequests)...)
+	// Rent-a-Root request locks terminate SSH sessions without invalidating the
+	// browser session that the user needs to switch back to ordinary access.
+	if !slices.Contains(id.Groups, teleport.RentARootAccessRequestRole) {
+		lockTargets = append(lockTargets, AccessRequestsToLockTargets(id.ActiveRequests)...)
+	}
 	return lockTargets
 }
 

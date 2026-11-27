@@ -151,7 +151,7 @@ const NodeConnect = ({ node }: { node: Node }) => {
             textTransform="none"
             onClick={() => setRootDialogOpen(true)}
           >
-            {activeRequestId ? 'Root access' : 'Request root access'}
+            Request root
           </ButtonBorder>
         ) : null}
       </Flex>

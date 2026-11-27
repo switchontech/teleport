@@ -234,8 +234,7 @@ export function RequestRootDialog({
           {hasActiveRootAccess && status === 'DENIED' && (
             <Alert kind="warning">
               This request was denied after activation. End root access to
-              return to normal access; the existing session otherwise lasts
-              until it expires.
+              return to normal access.
             </Alert>
           )}
           {!hasActiveRootAccess && status === 'PENDING' && (

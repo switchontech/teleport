@@ -22,8 +22,10 @@ import (
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
+	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/testing/protocmp"
 
+	"github.com/gravitational/teleport"
 	"github.com/gravitational/teleport/api/types"
 	"github.com/gravitational/teleport/lib/services"
 	"github.com/gravitational/teleport/lib/sshca"
@@ -64,6 +66,18 @@ func TestLockTargetsFromTLSIdentity(t *testing.T) {
 		if diff := cmp.Diff(want, got, protocmp.Transform()); diff != "" {
 			t.Errorf("LockTargetsFromTLSIdentity mismatch (-want +got)\n%s", diff)
 		}
+	})
+
+	t.Run("rent-a-root browser remains usable", func(t *testing.T) {
+		identity := tlsca.Identity{
+			Username:       "llama",
+			Groups:         []string{"access", teleport.RentARootAccessRequestRole},
+			ActiveRequests: []string{"root-request"},
+		}
+
+		got := services.LockTargetsFromTLSIdentity(identity)
+		require.NotContains(t, got, types.LockTarget{AccessRequest: "root-request"})
+		require.Contains(t, got, types.LockTarget{User: identity.Username})
 	})
 }
 

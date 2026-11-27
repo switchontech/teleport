@@ -34,6 +34,7 @@
 - The tracked `cloud-read-access`, `cloud-admin-full-access`, and `ssh-access` roles currently set `ssh_file_copy: true`; verify the live roles match before rollout. If any effective role is false, SCP/SFTP remains disabled even when `rent-a-root` is true.
 - If policy requires file transfer to remain false for ordinary `cloud-read-access` but become true only during root access, stop before implementation: the additive assumed-role session cannot express that because false wins. Choose either the current policy (file transfer already allowed normally) or a separately designed elevated session that does not stack the denying role.
 - Set `disconnect_expired_cert: true` and cap the elevated certificate/session at one hour so an open root SSH/SCP/SFTP connection is terminated at expiry.
+- Denial creates an expiring lock for the approved access-request ID so active root SSH/SCP/SFTP connections are terminated without affecting the browser session, ordinary SSH sessions, or later requests.
 - Do not remove Teleport's general Enterprise gate for Resource Access Requests. Permit only the exact server-marked `rent-a-root` shape in Community builds; all other resource requests must continue to return `ErrRequiresEnterprise`.
 - Reject `root`, selected deployment service accounts, and malformed or unsafe `vs-user` values in the SSH access watcher before they can enter `ssh-access`. This is not a complete Linux service-account detector; dynamically named service accounts remain an operator-review risk.
 - Preserve the access-request create event and the dedicated approve/deny endpoint's access-request update event; session renewal emits no separate use event, while subsequent SSH events carry the active request ID. Avoid logging request MFA responses or credentials.
@@ -402,6 +403,7 @@ Commit: `docs(access): document rent-a-root lifecycle`
 - [ ] Existing `ssh-access` logins continue to work and never contain `root`.
 - [ ] Root SCP/SFTP works with a valid root certificate during the approved hour; ordinary-session file copy remains governed by the base-role policy.
 - [ ] Open elevated connections terminate at certificate expiry.
+- [ ] Denial terminates active connections carrying that request ID; ordinary sessions and later requests remain usable.
 - [ ] Generic Community resource requests remain Enterprise-gated.
 - [ ] The workflow builds and runs with the source-built open-source `modules.BuildOSS` variant, no Enterprise license, and no Enterprise source, assets, dependencies, or entitlements.
 - [ ] Remote users can obtain the complete corresponding source for the exact deployed fork revision.

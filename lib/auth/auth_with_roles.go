@@ -3362,6 +3362,24 @@ func (a *ServerWithRoles) SetAccessRequestState(ctx context.Context, params type
 		return trace.AccessDenied("directly updating the state of your own access requests is not permitted")
 	}
 
+	if params.State.IsDenied() &&
+		teleport.IsRentARootAccessRequest(reqs[0].GetRoles(), reqs[0].GetSystemAnnotations()) &&
+		(reqs[0].GetState().IsPending() || reqs[0].GetState().IsApproved()) {
+		expires := reqs[0].GetAccessExpiry().UTC()
+		lock, err := types.NewLock("rent-a-root-"+params.RequestID, types.LockSpecV2{
+			Target:  types.LockTarget{AccessRequest: params.RequestID},
+			Message: "Temporary root SSH access was revoked.",
+			Expires: &expires,
+		})
+		if err != nil {
+			return trace.Wrap(err)
+		}
+		lock.SetExpiry(expires)
+		if err := a.authServer.UpsertLock(ctx, lock); err != nil {
+			return trace.Wrap(err)
+		}
+	}
+
 	return a.authServer.SetAccessRequestState(ctx, params)
 }
 
