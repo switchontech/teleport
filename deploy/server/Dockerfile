@@ -118,11 +118,18 @@ FROM ui-builder AS binaries
 # re-downloading every crate from scratch and fully recompiling in release
 # mode every time. CARGO_HOME=/usr/local/cargo (set earlier), and cargo's
 # own build output defaults to <repo root>/target/ (no CARGO_TARGET_DIR set).
+# librdpclient.h is written by rdp-client's build script, is gitignored (so never
+# in the build context), yet /src/target is cached — so from build 2 on cargo calls
+# the crate fresh, skips build.rs, and cgo fails with "librdpclient.h: No such file".
+# Dropping that one crate's fingerprint forces the rebuild that writes it; deps stay cached.
 RUN --mount=type=cache,target=/root/go/pkg/mod \
     --mount=type=cache,target=/root/.cache/go-build \
     --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
-    make build/teleport build/tctl build/tsh
+    if [ ! -f lib/srv/desktop/rdp/rdpclient/librdpclient.h ]; then \
+        cargo clean -p rdp-client --release --target=x86_64-unknown-linux-gnu; \
+    fi; \
+    make TELEPORT_LDFLAGS= TOOLS_LDFLAGS= build/teleport build/tctl build/tsh
 
 # ── Stage: thin runtime — only the compiled binaries ─────────────────────────
 FROM ubuntu:22.04

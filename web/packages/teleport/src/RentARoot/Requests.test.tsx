@@ -115,7 +115,11 @@ test('shows pending, approved, and denied actions without workflow internals', a
   expect(screen.getByText('Approved')).toBeInTheDocument();
   expect(screen.getByText('Denied')).toBeInTheDocument();
   expect(screen.getAllByRole('button', { name: 'Approve' })).toHaveLength(1);
-  expect(screen.getAllByRole('button', { name: 'Deny' })).toHaveLength(2);
+  expect(screen.getAllByRole('button', { name: 'Deny' })).toHaveLength(1);
+  expect(screen.getAllByRole('button', { name: 'Revoke' })).toHaveLength(1);
+  expect(
+    screen.getByRole('button', { name: 'Approve' }).closest('td')
+  ).toHaveAttribute('align', 'left');
   expect(screen.getAllByText('server-one')).toHaveLength(3);
   expect(screen.getAllByText('node-1')).toHaveLength(3);
   expect(document.body).not.toHaveTextContent('internal-root-role');
@@ -163,12 +167,13 @@ test('shows action failures accessibly and does not downgrade the request', asyn
     .mockRejectedValue(new Error('MFA verification failed'));
 
   renderRequests();
-  await user.click(await screen.findByRole('button', { name: 'Deny' }));
-  await user.click(screen.getAllByRole('button', { name: 'Deny' }).at(-1)!);
+  await user.click(await screen.findByRole('button', { name: 'Revoke' }));
+  await user.click(screen.getAllByRole('button', { name: 'Revoke' }).at(-1)!);
 
   expect(
     await screen.findByText(/Complete MFA verification and try again/)
   ).toBeInTheDocument();
+  expect(screen.getByText(/Unable to revoke root access/)).toBeInTheDocument();
   expect(rentARootService.denyRequest).toHaveBeenCalledWith(
     'cluster',
     'request-1'

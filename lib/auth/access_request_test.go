@@ -1071,6 +1071,59 @@ func TestRentARootPendingExpiryUsesCreationTime(t *testing.T) {
 	require.Equal(t, stored[0].GetAccessExpiry(), stored[0].Expiry())
 }
 
+func TestRentARootRejectsUnapprovedRootRole(t *testing.T) {
+	modulestest.SetTestModules(t, modulestest.Modules{TestBuildType: modules.BuildOSS})
+	ctx := t.Context()
+	testPack := newAccessRequestTestPack(ctx, t)
+
+	issue := func(username string) error {
+		_, _, err := testPack.tlsServer.Auth().GenerateUserTestCertsWithContext(ctx, auth.GenerateUserTestCertsRequest{
+			SSHPubKey:      testPack.sshPubKey,
+			TLSPubKey:      testPack.tlsPubKey,
+			Username:       username,
+			TTL:            time.Hour,
+			RouteToCluster: testPack.clusterName,
+		})
+		return err
+	}
+	createUserAndRole := func(username, roleName string, logins []string, traits map[string][]string) {
+		role, err := types.NewRole(roleName, types.RoleSpecV6{
+			Allow: types.RoleConditions{
+				Logins:     logins,
+				NodeLabels: types.Labels{types.Wildcard: {types.Wildcard}},
+			},
+		})
+		require.NoError(t, err)
+		_, err = testPack.tlsServer.Auth().UpsertRole(ctx, role)
+		require.NoError(t, err)
+
+		user, err := types.NewUser(username)
+		require.NoError(t, err)
+		user.SetRoles([]string{roleName})
+		user.SetTraits(traits)
+		_, err = testPack.tlsServer.Auth().UpsertUser(ctx, user)
+		require.NoError(t, err)
+	}
+	workflowRole, err := types.NewRole(teleport.RentARootAccessRequestRole, types.RoleSpecV6{
+		Allow: types.RoleConditions{
+			Logins:     []string{"root"},
+			NodeLabels: types.Labels{types.Wildcard: {types.Wildcard}},
+		},
+	})
+	require.NoError(t, err)
+	_, err = testPack.tlsServer.Auth().UpsertRole(ctx, workflowRole)
+	require.NoError(t, err)
+
+	createUserAndRole("unapproved-root", "ordinary-root", []string{"root"}, nil)
+	require.True(t, trace.IsAccessDenied(issue("unapproved-root")))
+
+	createUserAndRole("trait-root", "templated-root", []string{"{{internal.logins}}"}, map[string][]string{"logins": {"root"}})
+	require.True(t, trace.IsAccessDenied(issue("trait-root")))
+
+	createUserAndRole("permanent-root", teleport.RentARootPermanentRootRole, []string{"root"}, nil)
+	require.NoError(t, issue("permanent-root"))
+}
+
 func TestRentARootCreationRequiresBaseNodeAccess(t *testing.T) {
 	modulestest.SetTestModules(t, modulestest.Modules{TestBuildType: modules.BuildOSS})
 	ctx := t.Context()

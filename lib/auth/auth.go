@@ -3891,6 +3891,19 @@ func generateCert(ctx context.Context, a *Server, req cert.Request, caType types
 			}
 		}
 	}
+	if modules.GetModules().BuildType() == modules.BuildOSS &&
+		slices.Contains(allowedLogins, "root") && rentARootAccessExpiry.IsZero() {
+		unscoped := certParams.UnscopedCertParams()
+		if unscoped == nil || !slices.Contains(unscoped.RoleNames(), teleport.RentARootPermanentRootRole) {
+			_, err := a.GetRole(ctx, teleport.RentARootAccessRequestRole)
+			switch {
+			case err == nil:
+				return nil, trace.AccessDenied("root login requires super-admin or an approved root access request")
+			case !trace.IsNotFound(err):
+				return nil, trace.Wrap(err)
+			}
+		}
+	}
 
 	issuanceNow := a.clock.Now().UTC()
 	notAfter := issuanceNow.Add(sessionTTL)

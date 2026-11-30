@@ -29,6 +29,7 @@ import (
 
 	"github.com/gravitational/teleport/api/constants"
 	"github.com/gravitational/teleport/api/types"
+	"github.com/gravitational/teleport/api/types/wrappers"
 	"github.com/gravitational/teleport/api/utils/keys"
 	scopedaccess "github.com/gravitational/teleport/lib/scopes/access"
 )
@@ -38,6 +39,7 @@ import (
 // meaningful for unscoped identities.
 type UnscopedCertificateParameters interface {
 	RoleNames() []string
+	Traits() wrappers.Traits
 	CertificateFormat() string
 	CertificateExtensions() []*types.CertExtension
 	CheckKubeGroupsAndUsers(ttl time.Duration, overrideTTL bool, matchers ...RoleMatcher) ([]string, []string, error)

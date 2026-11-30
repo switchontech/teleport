@@ -67,6 +67,8 @@ const (
 const (
 	// RentARootAccessRequestRole is the internal role used by the root access workflow.
 	RentARootAccessRequestRole = "rent-a-root"
+	// RentARootPermanentRootRole is the only static role allowed to grant root.
+	RentARootPermanentRootRole = "super-admin"
 	// RentARootAccessWorkflowAnnotationKey identifies the root access workflow.
 	RentARootAccessWorkflowAnnotationKey = "switchon.io/access-workflow"
 	// RentARootAccessWorkflowAnnotationValue identifies the root access workflow.

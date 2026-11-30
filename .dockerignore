@@ -4,4 +4,5 @@ build
 webassets
 .pnpm-store
 target
+lib/srv/desktop/rdp/rdpclient/librdpclient.h
 build.assets/.cache

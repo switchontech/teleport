@@ -11,6 +11,7 @@ spec:
       - resources: [node]
         verbs: [list, read]
       - resources: [role]
-        verbs: [list, read, update]
+        verbs: [read, update]
+        where: 'equals(resource.metadata.name, "ssh-access")'
   options:
-    max_session_ttl: 87600h0m0s
+    max_session_ttl: 8760h0m0s

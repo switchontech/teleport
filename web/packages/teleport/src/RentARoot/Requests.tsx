@@ -171,7 +171,7 @@ export function Requests({
     } catch {
       if (mounted.current) {
         setActionError(
-          `Unable to ${pendingAction.action} root access. Complete MFA verification and try again.`
+          `Unable to ${actionLabel(pendingAction).toLowerCase()} root access. Complete MFA verification and try again.`
         );
       }
     } finally {
@@ -284,19 +284,19 @@ function ActionCell({
   onDeny: () => void;
 }) {
   if (request.state === 'DENIED') {
-    return <Cell />;
+    return <Cell align="left" />;
   }
 
   return (
-    <Cell align="right">
-      <Flex gap={2} justifyContent="flex-end">
+    <Cell align="left">
+      <Flex gap={2}>
         {request.state === 'PENDING' && (
           <Button size="small" disabled={disabled} onClick={onApprove}>
             Approve
           </Button>
         )}
         <ButtonWarning size="small" disabled={disabled} onClick={onDeny}>
-          Deny
+          {request.state === 'APPROVED' ? 'Revoke' : 'Deny'}
         </ButtonWarning>
       </Flex>
     </Cell>
@@ -317,17 +317,17 @@ function ConfirmActionDialog({
   onConfirm: () => void;
 }) {
   const { action, request } = pendingAction;
-  const actionLabel = action === 'approve' ? 'Approve' : 'Deny';
+  const label = actionLabel(pendingAction);
   const node = request.nodeDisplayName || request.nodeName;
 
   return (
     <Dialog onClose={onCancel} open={true}>
       <DialogHeader>
-        <DialogTitle>{actionLabel} root access?</DialogTitle>
+        <DialogTitle>{label} root access?</DialogTitle>
       </DialogHeader>
       <DialogContent width="500px">
         <P1>
-          {actionLabel} root access requested by{' '}
+          {label} root access requested by{' '}
           <Text as="span" bold>
             {request.user}
           </Text>{' '}
@@ -345,11 +345,12 @@ function ConfirmActionDialog({
       </DialogContent>
       <DialogFooter>
         <Button
+          mr={3}
           intent={action === 'deny' ? 'danger' : 'primary'}
           disabled={isSubmitting}
           onClick={onConfirm}
         >
-          {actionLabel}
+          {label}
         </Button>
         <ButtonSecondary disabled={isSubmitting} onClick={onCancel}>
           Cancel
@@ -357,6 +358,13 @@ function ConfirmActionDialog({
       </DialogFooter>
     </Dialog>
   );
+}
+
+function actionLabel({ action, request }: PendingAction) {
+  if (action === 'approve') {
+    return 'Approve';
+  }
+  return request.state === 'APPROVED' ? 'Revoke' : 'Deny';
 }
 
 function isCurrent(request: RentARootRequest, now: number) {

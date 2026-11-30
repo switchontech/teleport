@@ -3,7 +3,7 @@ version: v7
 metadata:
   name: cloud-read-access
   description: >-
-    Can SSH into servers and view session recordings/logs.
+    Can SSH into servers and view their own session recordings.
     Cannot add, remove, or change anything.
 spec:
   allow:
@@ -24,8 +24,11 @@ spec:
         switchon.io/access-workflow:
           - rent-a-root
     rules:
-      - resources: [node, app, session, event]
+      - resources: [node, app]
         verbs: [list, read]
+      - resources: [session]
+        verbs: [list, read]
+        where: 'contains(session.participants, user.metadata.name)'
   options:
     max_session_ttl: 12h0m0s
     ssh_file_copy: true

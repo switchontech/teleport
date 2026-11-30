@@ -51,6 +51,41 @@ func TestOrdinaryRolesDoNotGrantRootFromTraits(t *testing.T) {
 	}
 }
 
+func TestSSHAccessWatcherCanUpdateOnlySSHAccessRole(t *testing.T) {
+	watcher := loadRole(t, "ssh-access-watcher.yaml")
+	found := false
+	for _, rule := range watcher.GetRules(types.Allow) {
+		if slices.Contains(rule.Resources, types.KindRole) {
+			found = true
+			if rule.Where != `equals(resource.metadata.name, "ssh-access")` {
+				t.Fatalf("watcher role update is not restricted to ssh-access: %q", rule.Where)
+			}
+		}
+	}
+	if !found {
+		t.Fatal("watcher has no ssh-access role update rule")
+	}
+}
+
+func TestCloudReadCanViewOnlyOwnSessionsAndNoAuditEvents(t *testing.T) {
+	role := loadRole(t, "cloud-read-access.yaml")
+	foundOwnSessions := false
+	for _, rule := range role.GetRules(types.Allow) {
+		if slices.Contains(rule.Resources, types.KindEvent) {
+			t.Fatal("cloud-read-access can list cluster-wide audit events")
+		}
+		if slices.Contains(rule.Resources, types.KindSession) {
+			foundOwnSessions = true
+			if rule.Where != `contains(session.participants, user.metadata.name)` {
+				t.Fatalf("cloud-read-access session rule is not limited to the current user: %q", rule.Where)
+			}
+		}
+	}
+	if !foundOwnSessions {
+		t.Fatal("cloud-read-access cannot view its own session recordings")
+	}
+}
+
 func loadRole(t *testing.T, name string) types.Role {
 	t.Helper()
 	raw, err := os.ReadFile(name)

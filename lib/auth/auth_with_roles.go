@@ -3365,7 +3365,7 @@ func (a *ServerWithRoles) SetAccessRequestState(ctx context.Context, params type
 	if params.State.IsDenied() &&
 		teleport.IsRentARootAccessRequest(reqs[0].GetRoles(), reqs[0].GetSystemAnnotations()) &&
 		(reqs[0].GetState().IsPending() || reqs[0].GetState().IsApproved()) {
-		expires := reqs[0].GetAccessExpiry().UTC()
+		expires := rentARootRevocationExpiry(reqs[0])
 		lock, err := types.NewLock("rent-a-root-"+params.RequestID, types.LockSpecV2{
 			Target:  types.LockTarget{AccessRequest: params.RequestID},
 			Message: "Temporary root SSH access was revoked.",
@@ -3381,6 +3381,15 @@ func (a *ServerWithRoles) SetAccessRequestState(ctx context.Context, params type
 	}
 
 	return a.authServer.SetAccessRequestState(ctx, params)
+}
+
+func rentARootRevocationExpiry(req types.AccessRequest) time.Time {
+	expires := req.GetAccessExpiry().UTC()
+	latestCertificateExpiry := req.GetCreationTime().UTC().Add(teleport.RentARootPendingDuration + teleport.RentARootAccessDuration)
+	if latestCertificateExpiry.After(expires) {
+		return latestCertificateExpiry
+	}
+	return expires
 }
 
 // AuthorizeAccessReviewRequest checks if the current user is allowed to submit the given access review request.
