@@ -93,7 +93,7 @@
     "react-error-boundary": "^6.1.2",
     "react-hook-form": "^7.85.0",
     "react-is": "^19.2.8",
-    "react-router": "^8.3.0",
+    "react-router": "^8.5.1",
     "react-select": "^5.10.2",
     "react-transition-group": "^4.4.5",
     "styled-components": "^6.5.1",
