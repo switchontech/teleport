@@ -29,6 +29,7 @@ import { UploadForm } from './UploadForm';
 export interface FileTransferStatelessProps {
   openedDialog: FileTransferDialogDirection;
   files: TransferredFile[];
+  initialPath?: string;
   backgroundColor?: string;
   // errorText is any general error that isn't related to a specific transfer
   errorText?: string;
@@ -37,7 +38,7 @@ export interface FileTransferStatelessProps {
 
   onAddDownload(sourcePath: string): void;
 
-  onAddUpload(destinationPath: string, file: File): void;
+  onAddUpload(destinationPath: string, file: File): Promise<void> | void;
 
   onCancel(id: string): void;
 }
@@ -47,11 +48,21 @@ export function FileTransferStateless(props: FileTransferStatelessProps) {
     props.openedDialog === FileTransferDialogDirection.Download
       ? {
           header: 'Download Files',
-          Form: <DownloadForm onAddDownload={props.onAddDownload} />,
+          Form: (
+            <DownloadForm
+              initialPath={props.initialPath}
+              onAddDownload={props.onAddDownload}
+            />
+          ),
         }
       : {
           header: 'Upload Files',
-          Form: <UploadForm onAddUpload={props.onAddUpload} />,
+          Form: (
+            <UploadForm
+              initialPath={props.initialPath}
+              onAddUpload={props.onAddUpload}
+            />
+          ),
         };
 
   return (

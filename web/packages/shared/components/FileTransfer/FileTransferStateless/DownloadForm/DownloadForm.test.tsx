@@ -42,6 +42,14 @@ test('button is enabled when path points to file', () => {
   expect(screen.getByTitle('Download')).toBeEnabled();
 });
 
+test('uses the provided initial path', () => {
+  render(
+    <DownloadForm initialPath="/home/customer/" onAddDownload={() => {}} />
+  );
+
+  expect(getFilePathInput()).toHaveValue('/home/customer/');
+});
+
 test('onAddDownload is invoked when the from is submitted', () => {
   const handleAddDownload = jest.fn();
   const filePath = '/Users/file.txt';

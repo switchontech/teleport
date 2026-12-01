@@ -28,6 +28,7 @@ import {
 
 interface FileTransferProps {
   transferHandlers: TransferHandlers;
+  initialPath?: string;
   // errorText is any general error that isn't related to a specific transfer
   errorText?: string;
   /**
@@ -85,6 +86,7 @@ export function FileTransfer(props: FileTransferProps) {
       {openedDialog && (
         <FileTransferDialog
           errorText={props.errorText}
+          initialPath={props.initialPath}
           openedDialog={openedDialog}
           transferHandlers={props.transferHandlers}
           onCloseDialog={handleCloseDialog}
@@ -95,7 +97,10 @@ export function FileTransfer(props: FileTransferProps) {
 }
 
 export function FileTransferDialog(
-  props: Pick<FileTransferProps, 'transferHandlers' | 'errorText'> & {
+  props: Pick<
+    FileTransferProps,
+    'transferHandlers' | 'errorText' | 'initialPath'
+  > & {
     openedDialog: FileTransferDialogDirection;
     onCloseDialog(isAnyTransferInProgress: boolean): void;
   }
@@ -110,8 +115,8 @@ export function FileTransferDialog(
     });
   }
 
-  function handleAddUpload(destinationPath: string, file: File): void {
-    filesStore.start({
+  function handleAddUpload(destinationPath: string, file: File) {
+    return filesStore.start({
       name: file.name,
       runFileTransfer: abortController =>
         props.transferHandlers.getUploader(
@@ -129,6 +134,7 @@ export function FileTransferDialog(
   return (
     <FileTransferStateless
       errorText={props.errorText}
+      initialPath={props.initialPath}
       openedDialog={props.openedDialog}
       files={filesStore.files}
       onCancel={filesStore.cancel}

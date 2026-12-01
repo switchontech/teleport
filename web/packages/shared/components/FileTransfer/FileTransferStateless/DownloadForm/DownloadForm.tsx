@@ -24,11 +24,12 @@ import { ButtonPrimary } from 'design/Button';
 import { Form, PathInput } from '../CommonElements';
 
 interface DownloadFormProps {
+  initialPath?: string;
   onAddDownload(sourcePath: string): void;
 }
 
 export function DownloadForm(props: DownloadFormProps) {
-  const [sourcePath, setSourcePath] = useState('/');
+  const [sourcePath, setSourcePath] = useState(props.initialPath ?? '/');
   const inputId = useId();
   const isSourcePathValid = !sourcePath.endsWith('/');
 

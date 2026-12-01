@@ -114,6 +114,7 @@ function DocumentSsh({ doc, visible }: PropTypes) {
             isSearchKeyboardEvent={isSearchKeyboardEvent}
           />
           <FileTransfer
+            initialPath={doc.login === 'root' ? '/' : `/home/${doc.login}/`}
             FileTransferRequestsComponent={
               <FileTransferRequests
                 onDeny={handleFileTransferDecision}

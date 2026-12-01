@@ -32,6 +32,7 @@ import { FileTransferDialogDirection } from './FileTransferStateless';
 function FileTransferTestWrapper(props: {
   beforeClose?: () => boolean | Promise<boolean>;
   afterClose?: () => void;
+  initialPath?: string;
   transferHandlers: TransferHandlers;
 }) {
   return (
@@ -51,6 +52,17 @@ test('click opens correct dialog', () => {
     />
   );
   expect(screen.getByText('Download Files')).toBeInTheDocument();
+});
+
+test('uses the provided initial path', () => {
+  render(
+    <FileTransferTestWrapper
+      initialPath="/home/customer/"
+      transferHandlers={undefined}
+    />
+  );
+
+  expect(screen.getByLabelText('File Path')).toHaveValue('/home/customer/');
 });
 
 test('downloads component changes when file transfer callbacks are called', async () => {

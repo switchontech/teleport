@@ -25,22 +25,27 @@ import { NoteAdded } from 'design/Icon';
 import { Form, PathInput } from '../CommonElements';
 
 interface UploadFormProps {
-  onAddUpload(destinationPath: string, file: File): void;
+  initialPath?: string;
+  onAddUpload(destinationPath: string, file: File): Promise<void> | void;
 }
 
 export function UploadForm(props: UploadFormProps) {
   const dropzoneRef = useRef<HTMLButtonElement>(null);
   const fileSelectorRef = useRef<HTMLInputElement>(null);
-  const [destinationPath, setDestinationPath] = useState('/');
+  const [destinationPath, setDestinationPath] = useState(
+    props.initialPath ?? '/'
+  );
 
-  function onFileSelected(e: React.ChangeEvent<HTMLInputElement>): void {
-    upload(Array.from(e.target.files));
+  async function onFileSelected(
+    e: React.ChangeEvent<HTMLInputElement>
+  ): Promise<void> {
+    await upload(Array.from(e.target.files));
   }
 
-  function upload(files: File[]): void {
-    files.forEach(file => {
-      props.onAddUpload(destinationPath, file);
-    });
+  async function upload(files: File[]): Promise<void> {
+    for (const file of files) {
+      await props.onAddUpload(destinationPath, file);
+    }
   }
 
   function openFilePicker(): void {
@@ -49,13 +54,15 @@ export function UploadForm(props: UploadFormProps) {
     fileSelectorRef.current.click();
   }
 
-  function handleDrop(e: React.DragEvent<HTMLButtonElement>): void {
+  async function handleDrop(
+    e: React.DragEvent<HTMLButtonElement>
+  ): Promise<void> {
     removeDropzoneStyle(e);
 
     const { files } = e.dataTransfer;
     e.preventDefault();
     e.stopPropagation();
-    upload(Array.from(files));
+    await upload(Array.from(files));
   }
 
   function handleKeyDown(event: React.KeyboardEvent): void {

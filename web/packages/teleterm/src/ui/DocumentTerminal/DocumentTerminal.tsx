@@ -102,6 +102,7 @@ function TerminalComponent(props: {
     doc.kind === 'doc.terminal_tsh_node' && doc.status === 'connected';
   const $fileTransfer = doc.kind === 'doc.terminal_tsh_node' && (
     <FileTransfer
+      initialPath={doc.login === 'root' ? '/' : `/home/${doc.login}/`}
       beforeClose={() =>
         // TODO (gzdunek): replace with a native dialog
         window.confirm('Are you sure you want to cancel file transfers?')

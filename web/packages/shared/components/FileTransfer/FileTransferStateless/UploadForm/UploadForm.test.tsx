@@ -16,7 +16,7 @@
  * along with this program.  If not, see <http://www.gnu.org/licenses/>.
  */
 
-import { fireEvent, render, screen } from 'design/utils/testing';
+import { fireEvent, render, screen, waitFor } from 'design/utils/testing';
 
 import { UploadForm } from './UploadForm';
 
@@ -41,7 +41,7 @@ test('file input is disabled when path is empty', () => {
   expect(getFileInput()).toBeDisabled();
 });
 
-test('files can be selected using input', () => {
+test('files can be selected using input', async () => {
   const handleAddUpload = jest.fn();
 
   render(<UploadForm onAddUpload={handleAddUpload} />);
@@ -50,12 +50,36 @@ test('files can be selected using input', () => {
     target: { files },
   });
 
-  expect(handleAddUpload).toHaveBeenCalledTimes(2);
+  await waitFor(() => expect(handleAddUpload).toHaveBeenCalledTimes(2));
   expect(handleAddUpload).toHaveBeenCalledWith('/', files[0]);
   expect(handleAddUpload).toHaveBeenCalledWith('/', files[1]);
 });
 
-test('files can be dropped into upload area', () => {
+test('uses the provided initial path', () => {
+  render(<UploadForm initialPath="/home/customer/" onAddUpload={() => {}} />);
+
+  expect(getUploadDestinationInput()).toHaveValue('/home/customer/');
+});
+
+test('starts selected files one at a time', async () => {
+  let finishFirstUpload: () => void;
+  const firstUpload = new Promise<void>(resolve => {
+    finishFirstUpload = resolve;
+  });
+  const handleAddUpload = jest
+    .fn()
+    .mockReturnValueOnce(firstUpload)
+    .mockResolvedValueOnce(undefined);
+
+  render(<UploadForm onAddUpload={handleAddUpload} />);
+  fireEvent.change(getFileInput(), { target: { files } });
+
+  expect(handleAddUpload).toHaveBeenCalledTimes(1);
+  finishFirstUpload();
+  await waitFor(() => expect(handleAddUpload).toHaveBeenCalledTimes(2));
+});
+
+test('files can be dropped into upload area', async () => {
   const handleAddUpload = jest.fn();
 
   render(<UploadForm onAddUpload={handleAddUpload} />);
@@ -64,7 +88,7 @@ test('files can be dropped into upload area', () => {
     dataTransfer: { files },
   });
 
-  expect(handleAddUpload).toHaveBeenCalledTimes(2);
+  await waitFor(() => expect(handleAddUpload).toHaveBeenCalledTimes(2));
   expect(handleAddUpload).toHaveBeenCalledWith('/', files[0]);
   expect(handleAddUpload).toHaveBeenCalledWith('/', files[1]);
 });
