@@ -106,30 +106,22 @@ RUN --mount=type=cache,target=/root/go/pkg/mod \
     --mount=type=cache,target=/src/node_modules \
     --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
-    make build-ui
+    make ensure-webassets
 
 # ── Stage: Go binaries — needs ui-builder's webassets for go:embed ──────────
 FROM ui-builder AS binaries
 
-# `teleport`/`tsh`'s Make targets are .PHONY and unconditionally depend on
-# `rdpclient`/`rdpdecoder` (Windows desktop RDP support), which are separate
-# `cargo build --release` invocations — these run on every single build
-# regardless of what changed, and without a cache mount here they were
-# re-downloading every crate from scratch and fully recompiling in release
-# mode every time. CARGO_HOME=/usr/local/cargo (set earlier), and cargo's
-# own build output defaults to <repo root>/target/ (no CARGO_TARGET_DIR set).
-# librdpclient.h is written by rdp-client's build script, is gitignored (so never
-# in the build context), yet /src/target is cached — so from build 2 on cargo calls
-# the crate fresh, skips build.rs, and cgo fails with "librdpclient.h: No such file".
-# Dropping that one crate's fingerprint forces the rebuild that writes it; deps stay cached.
+# This server does not provide Windows Desktop Access, so skip the Rust RDP
+# client/decoder while retaining tsh for SSH and the other supported protocols.
+# Serialize Go packages to stay within the deployment server's 4 GiB RAM limit.
 RUN --mount=type=cache,target=/root/go/pkg/mod \
     --mount=type=cache,target=/root/.cache/go-build \
-    --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/src/target \
-    if [ ! -f lib/srv/desktop/rdp/rdpclient/librdpclient.h ]; then \
-        cargo clean -p rdp-client --release --target=x86_64-unknown-linux-gnu; \
-    fi; \
-    make TELEPORT_LDFLAGS= TOOLS_LDFLAGS= build/teleport build/tctl build/tsh
+    GOMAXPROCS=2 make \
+        RDPCLIENT_SKIP_BUILD=1 \
+        GOFLAGS=-p=1 \
+        TELEPORT_LDFLAGS= \
+        TOOLS_LDFLAGS= \
+        build/teleport build/tctl build/tsh
 
 # ── Stage: thin runtime — only the compiled binaries ─────────────────────────
 FROM ubuntu:22.04
