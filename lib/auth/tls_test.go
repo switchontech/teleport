@@ -6128,6 +6128,33 @@ func newTestTLSServer(t testing.TB, opts ...testTLSServerOption) *authtest.TLSSe
 	return srv
 }
 
+func TestCachedAuthUnifiedResourceCacheWatchesNodeInventory(t *testing.T) {
+	srv := newTestTLSServer(t, withCacheEnabled(true))
+	cache := srv.Auth().UnifiedResourceCache
+	require.Eventually(t, cache.IsInitialized, 5*time.Second, 10*time.Millisecond)
+
+	node := &types.ServerV2{
+		Kind:    types.KindNode,
+		Version: types.V2,
+		Metadata: types.Metadata{
+			Name:      "inventory-node",
+			Namespace: apidefaults.Namespace,
+		},
+		Spec: types.ServerSpecV2{Hostname: "inventory-host"},
+	}
+	require.NoError(t, srv.Auth().Services.UpsertNodeInventory(t.Context(), node))
+
+	require.Eventually(t, func() bool {
+		for resource, err := range cache.NodesWithInventory(t.Context(), services.UnifiedResourcesIterateParams{}) {
+			if err != nil || resource.GetName() != node.GetName() {
+				continue
+			}
+			return resource.Offline
+		}
+		return false
+	}, 5*time.Second, 10*time.Millisecond)
+}
+
 func TestVerifyPeerCert(t *testing.T) {
 	t.Parallel()
 	const (

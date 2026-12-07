@@ -737,10 +737,24 @@ func (f fakeUnifiedResourcesClient) ListUnifiedResources(ctx context.Context, re
 	return f.resp, f.err
 }
 
-// TestGetUnifiedResourcesWithLogins validates that any logins provided
+func TestOfflineUnifiedResourceFieldsRoundTrip(t *testing.T) {
+	requestData, err := (&proto.ListUnifiedResourcesRequest{IncludeOfflineNodes: true}).Marshal()
+	require.NoError(t, err)
+	var request proto.ListUnifiedResourcesRequest
+	require.NoError(t, request.Unmarshal(requestData))
+	assert.True(t, request.IncludeOfflineNodes)
+
+	resourceData, err := (&proto.PaginatedResource{Offline: true}).Marshal()
+	require.NoError(t, err)
+	var resource proto.PaginatedResource
+	require.NoError(t, resource.Unmarshal(resourceData))
+	assert.True(t, resource.Offline)
+}
+
+// TestGetUnifiedResourcesWithEnrichedResourceFields validates that enriched fields provided
 // in a [proto.PaginatedResource] are correctly parsed and applied to
 // the corresponding [types.EnrichedResource].
-func TestGetUnifiedResourcesWithLogins(t *testing.T) {
+func TestGetUnifiedResourcesWithEnrichedResourceFields(t *testing.T) {
 	ctx := context.Background()
 
 	clt := fakeUnifiedResourcesClient{
@@ -749,14 +763,17 @@ func TestGetUnifiedResourcesWithLogins(t *testing.T) {
 				{
 					Resource: &proto.PaginatedResource_Node{Node: &types.ServerV2{}},
 					Logins:   []string{"alice", "bob"},
+					Offline:  true,
 				},
 				{
 					Resource: &proto.PaginatedResource_WindowsDesktop{WindowsDesktop: &types.WindowsDesktopV3{}},
 					Logins:   []string{"llama"},
+					Offline:  true,
 				},
 				{
 					Resource: &proto.PaginatedResource_AppServer{AppServer: &types.AppServerV3{}},
 					Logins:   []string{"llama"},
+					Offline:  true,
 				},
 			},
 		},
@@ -774,6 +791,7 @@ func TestGetUnifiedResourcesWithLogins(t *testing.T) {
 	require.Len(t, resources, len(clt.resp.Resources))
 
 	for _, enriched := range resources {
+		assert.True(t, enriched.Offline)
 		switch enriched.ResourceWithLabels.(type) {
 		case *types.ServerV2:
 			assert.Equal(t, enriched.Logins, clt.resp.Resources[0].Logins)

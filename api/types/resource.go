@@ -151,6 +151,8 @@ type EnrichedResource struct {
 	// an access request to access. This is done during `ListUnifiedResources` when
 	// searchAsRoles is true
 	RequiresRequest bool
+	// Offline is true when the node is present in offline inventory only.
+	Offline bool
 }
 
 // EnrichedResources is a wrapper of []*EnrichedResource.

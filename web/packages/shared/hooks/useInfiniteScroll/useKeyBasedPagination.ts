@@ -32,6 +32,8 @@ import { ResourcesResponse } from 'teleport/services/agents';
 // eslint-disable-next-line no-restricted-imports -- FIXME
 import { ApiError } from 'teleport/services/api/parseError';
 
+const MAX_REFRESH_PAGE_SIZE = 1000;
+
 /**
  * Supports fetching more data from the server when more data is available. Pass
  * a `fetchFunc` that retrieves a single batch of data. After the initial
@@ -65,16 +67,27 @@ export function useKeyBasedPagination<T>({
   // cause rerenders.
   const abortController = useRef<AbortController | null>(null);
   const pendingPromise = useRef<Promise<ResourcesResponse<T>> | null>(null);
+  const refreshAbortController = useRef<AbortController | null>(null);
+  const refreshPromise = useRef<Promise<void> | null>(null);
+  const viewGeneration = useRef(0);
 
   useEffect(() => {
-    // Abort a pending request when the hook unmounts.
-    return () => abortController.current?.abort();
+    // Abort pending requests when the hook unmounts.
+    return () => {
+      viewGeneration.current += 1;
+      abortController.current?.abort();
+      refreshAbortController.current?.abort();
+    };
   }, []);
 
   const clear = useCallback(() => {
+    viewGeneration.current += 1;
     abortController.current?.abort();
     abortController.current = null;
     pendingPromise.current = null;
+    refreshAbortController.current?.abort();
+    refreshAbortController.current = null;
+    refreshPromise.current = null;
 
     setState({
       attempt: { status: '', statusText: '' },
@@ -101,6 +114,9 @@ export function useKeyBasedPagination<T>({
       }
 
       try {
+        // A foreground request owns the next resource window. A refresh that
+        // started earlier must not replace it while this request is pending.
+        viewGeneration.current += 1;
         setState({
           ...stateRef.current,
           attempt: { status: 'processing' },
@@ -126,6 +142,7 @@ export function useKeyBasedPagination<T>({
         pendingPromise.current = null;
         abortController.current = null;
 
+        viewGeneration.current += 1;
         setState({
           resources: [...resources, ...res[dataKey]],
           startKey: res.startKey,
@@ -162,7 +179,91 @@ export function useKeyBasedPagination<T>({
     ]
   );
 
+  const refreshLoaded = useCallback(async () => {
+    const { resources } = stateRef.current;
+    if (resources.length === 0 || refreshPromise.current) {
+      return;
+    }
+
+    const generation = viewGeneration.current;
+    const controller = new AbortController();
+    let refresh: Promise<void>;
+    const isCurrent = () =>
+      refreshPromise.current === refresh &&
+      refreshAbortController.current === controller &&
+      viewGeneration.current === generation;
+
+    refresh = Promise.resolve().then(async () => {
+      const refreshedResources: T[] = [];
+      const seenStartKeys = new Set<string>();
+      let startKey = '';
+
+      try {
+        while (refreshedResources.length < resources.length) {
+          if (seenStartKeys.has(startKey)) {
+            return;
+          }
+          seenStartKeys.add(startKey);
+
+          const res = await fetchFunc(
+            {
+              limit: Math.min(
+                MAX_REFRESH_PAGE_SIZE,
+                resources.length - refreshedResources.length
+              ),
+              startKey,
+            },
+            controller.signal
+          );
+          if (!isCurrent()) {
+            return;
+          }
+
+          refreshedResources.push(...res[dataKey]);
+          if (!res.startKey) {
+            setState({
+              ...stateRef.current,
+              resources: refreshedResources,
+              startKey: '',
+              finished: true,
+            });
+            return;
+          }
+          if (res.startKey === startKey || seenStartKeys.has(res.startKey)) {
+            return;
+          }
+          if (res[dataKey].length === 0) {
+            return;
+          }
+          startKey = res.startKey;
+        }
+
+        if (!isCurrent()) {
+          return;
+        }
+        setState({
+          ...stateRef.current,
+          resources: refreshedResources,
+          startKey,
+          finished: false,
+        });
+      } catch {
+        // Background refresh failures intentionally leave foreground state unchanged.
+      } finally {
+        if (refreshPromise.current === refresh) {
+          refreshPromise.current = null;
+          refreshAbortController.current = null;
+        }
+      }
+    });
+    refreshAbortController.current = controller;
+    refreshPromise.current = refresh;
+
+    return refresh;
+  }, [dataKey, fetchFunc, setState, stateRef]);
+
   function updateFetchedResources(modifiedResources: T[]) {
+    viewGeneration.current += 1;
     setState({
       ...stateRef.current,
       resources: modifiedResources,
@@ -171,6 +272,7 @@ export function useKeyBasedPagination<T>({
 
   return {
     fetch,
+    refreshLoaded,
     clear,
     attempt: stateRef.current.attempt,
     resources: stateRef.current.resources,
@@ -225,6 +327,8 @@ export type KeyBasedPagination<T> = {
    * the server with requests.
    */
   fetch(options?: { force?: boolean; clear?: boolean }): Promise<void>;
+  /** Refreshes the already-loaded resource window without resetting pagination. */
+  refreshLoaded(): Promise<void>;
   /** Aborts a pending request and clears the state. **/
   clear(): void;
   attempt: Attempt;

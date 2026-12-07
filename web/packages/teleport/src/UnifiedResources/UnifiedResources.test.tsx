@@ -1,3 +1,4 @@
+import { act, renderHook } from '@testing-library/react';
 import { createMemoryHistory } from 'history';
 import { Router } from 'react-router';
 
@@ -13,7 +14,11 @@ import websession from 'teleport/services/websession';
 import { makeTestUserContext } from 'teleport/User/testHelpers/makeTestUserContext';
 import { mockUserContextProviderWith } from 'teleport/User/testHelpers/mockUserContextWith';
 
-import { ClusterResources } from './UnifiedResources';
+import {
+  ClusterResources,
+  NODE_RESOURCES_REFRESH_INTERVAL,
+  useNodeResourcesRefresh,
+} from './UnifiedResources';
 
 jest.mock('teleport/Main', () => ({ useNoMinWidth: () => {} }));
 jest.mock('shared/components/SlidingSidePanel/InfoGuide', () => ({
@@ -101,3 +106,60 @@ test.each([
     );
   }
 );
+
+afterEach(() => jest.useRealTimers());
+
+test.each([undefined, ['node'], ['node', 'app']])(
+  'refreshes resources that include nodes: %s',
+  kinds => {
+    jest.useFakeTimers();
+    const refreshLoaded = jest.fn().mockResolvedValue(undefined);
+
+    renderHook(() => useNodeResourcesRefresh(kinds, refreshLoaded));
+
+    act(() => jest.advanceTimersByTime(NODE_RESOURCES_REFRESH_INTERVAL));
+
+    expect(refreshLoaded).toHaveBeenCalledWith();
+  }
+);
+
+test.each<{ kinds: string[] }>([{ kinds: ['app'] }, { kinds: ['db'] }])(
+  'does not refresh resources without nodes: $kinds',
+  ({ kinds }) => {
+    jest.useFakeTimers();
+    const refreshLoaded = jest.fn().mockResolvedValue(undefined);
+
+    renderHook(() => useNodeResourcesRefresh(kinds, refreshLoaded));
+
+    act(() => jest.advanceTimersByTime(NODE_RESOURCES_REFRESH_INTERVAL));
+
+    expect(refreshLoaded).not.toHaveBeenCalled();
+  }
+);
+
+test('waits for a node refresh to finish before scheduling the next one and cleans up', async () => {
+  jest.useFakeTimers();
+  let finishRefresh: () => void;
+  const refreshLoaded = jest.fn(
+    () =>
+      new Promise<void>(resolve => {
+        finishRefresh = resolve;
+      })
+  );
+  const { unmount } = renderHook(() =>
+    useNodeResourcesRefresh(['node'], refreshLoaded)
+  );
+
+  act(() => jest.advanceTimersByTime(NODE_RESOURCES_REFRESH_INTERVAL));
+  expect(refreshLoaded).toHaveBeenCalledTimes(1);
+  act(() => jest.advanceTimersByTime(NODE_RESOURCES_REFRESH_INTERVAL * 2));
+  expect(refreshLoaded).toHaveBeenCalledTimes(1);
+
+  await act(async () => finishRefresh());
+  act(() => jest.advanceTimersByTime(NODE_RESOURCES_REFRESH_INTERVAL));
+  expect(refreshLoaded).toHaveBeenCalledTimes(2);
+
+  unmount();
+  act(() => jest.advanceTimersByTime(NODE_RESOURCES_REFRESH_INTERVAL));
+  expect(refreshLoaded).toHaveBeenCalledTimes(2);
+});

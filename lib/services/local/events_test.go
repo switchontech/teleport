@@ -26,6 +26,7 @@ import (
 	"github.com/jonboulle/clockwork"
 	"github.com/stretchr/testify/require"
 
+	apidefaults "github.com/gravitational/teleport/api/defaults"
 	provisioningv1 "github.com/gravitational/teleport/api/gen/proto/go/teleport/provisioning/v1"
 	"github.com/gravitational/teleport/api/types"
 	"github.com/gravitational/teleport/lib/auth/authcatest"
@@ -251,4 +252,45 @@ func TestWatchers(t *testing.T) {
 			test.validateEvents(ctx, t, watcher)
 		})
 	}
+}
+
+func TestNodeInventoryWatcher(t *testing.T) {
+	ctx := newTestContext(t)
+	clock := clockwork.NewFakeClock()
+	bk, err := memory.New(memory.Config{Clock: clock})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, bk.Close()) })
+
+	watcher, err := NewEventsService(bk).NewWatcher(ctx, types.Watch{Kinds: []types.WatchKind{{Kind: services.KindNodeInventory}}})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, watcher.Close()) })
+	require.Equal(t, types.OpInit, fetchEvent(t, watcher, time.Second).Type)
+
+	presence := NewPresenceService(bk)
+	node := &types.ServerV2{
+		Kind:    types.KindNode,
+		Version: types.V2,
+		Metadata: types.Metadata{
+			Name:      "inventory-node",
+			Namespace: apidefaults.Namespace,
+		},
+		Spec: types.ServerSpecV2{Hostname: "inventory-host"},
+	}
+	require.NoError(t, presence.UpsertNodeInventory(ctx, node))
+
+	put := fetchEvent(t, watcher, time.Second)
+	require.Equal(t, types.OpPut, put.Type)
+	inventory, ok := put.Resource.(*types.ServerV2)
+	require.True(t, ok)
+	require.Equal(t, services.KindNodeInventory, inventory.GetKind())
+	require.Empty(t, inventory.GetAddr())
+
+	key := backend.NewKey(nodeInventoryPrefix, apidefaults.Namespace, node.GetName())
+	clock.Advance(nodeInventoryTTL)
+	_, err = bk.Get(ctx, key)
+	require.Error(t, err)
+	deleted := fetchEvent(t, watcher, time.Second)
+	require.Equal(t, types.OpDelete, deleted.Type)
+	require.Equal(t, services.KindNodeInventory, deleted.Resource.GetKind())
+	require.Equal(t, node.GetName(), deleted.Resource.GetName())
 }

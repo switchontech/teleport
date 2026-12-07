@@ -74,6 +74,7 @@ import (
 	"github.com/gravitational/teleport/api/types"
 	apievents "github.com/gravitational/teleport/api/types/events"
 	"github.com/gravitational/teleport/api/types/installers"
+	apiutils "github.com/gravitational/teleport/api/utils"
 	"github.com/gravitational/teleport/api/utils/clientutils"
 	"github.com/gravitational/teleport/api/utils/keys"
 	apisshutils "github.com/gravitational/teleport/api/utils/sshutils"
@@ -3407,6 +3408,7 @@ func makeUnifiedResourceRequest(r *http.Request) (*proto.ListUnifiedResourcesReq
 			types.KindGitServer,
 		}
 	}
+	requestedKinds := apiutils.Deduplicate(kinds)
 
 	startKey := values.Get("startKey")
 	includeRequestable := values.Get("includedResourceMode") == IncludedResourceModeAll
@@ -3422,6 +3424,7 @@ func makeUnifiedResourceRequest(r *http.Request) (*proto.ListUnifiedResourcesReq
 		SearchKeywords:      client.ParseSearchKeywords(values.Get("search"), ' '),
 		UseSearchAsRoles:    useSearchAsRoles,
 		IncludeLogins:       true,
+		IncludeOfflineNodes: slices.Contains(requestedKinds, types.KindNode),
 		IncludeRequestable:  includeRequestable,
 	}, nil
 }
@@ -3516,7 +3519,9 @@ func (h *Handler) clusterUnifiedResourcesGet(w http.ResponseWriter, request *htt
 				if err != nil {
 					return nil, trace.Wrap(err)
 				}
-				unifiedResources = append(unifiedResources, ui.MakeServer(cluster.GetName(), r, logins, enriched.RequiresRequest))
+				node := ui.MakeServer(cluster.GetName(), r, logins, enriched.RequiresRequest)
+				node.Offline = enriched.Offline
+				unifiedResources = append(unifiedResources, node)
 			case types.KindGitServer:
 				unifiedResources = append(unifiedResources, ui.MakeGitServer(cluster.GetName(), r, enriched.RequiresRequest))
 			}

@@ -19,9 +19,11 @@
 package local
 
 import (
+	"bytes"
 	"context"
 	"iter"
 	"log/slog"
+	"maps"
 	"sort"
 	"time"
 
@@ -221,13 +223,29 @@ func (s *PresenceService) upsertServer(ctx context.Context, prefix string, serve
 // DeleteAllNodes deletes all nodes in a namespace
 func (s *PresenceService) DeleteAllNodes(ctx context.Context, namespace string) error {
 	startKey := backend.ExactKey(nodesPrefix, namespace)
-	return s.DeleteRange(ctx, startKey, backend.RangeEnd(startKey))
+	liveErr := s.DeleteRange(ctx, startKey, backend.RangeEnd(startKey))
+	inventoryStartKey := backend.ExactKey(nodeInventoryPrefix, namespace)
+	inventoryErr := s.DeleteRange(ctx, inventoryStartKey, backend.RangeEnd(inventoryStartKey))
+	if liveErr != nil {
+		return trace.Wrap(liveErr)
+	}
+	return trace.Wrap(inventoryErr)
 }
 
 // DeleteNode deletes node
 func (s *PresenceService) DeleteNode(ctx context.Context, namespace string, name string) error {
-	key := backend.NewKey(nodesPrefix, namespace, name)
-	return s.Delete(ctx, key)
+	liveErr := s.Delete(ctx, backend.NewKey(nodesPrefix, namespace, name))
+	inventoryErr := s.Delete(ctx, backend.NewKey(nodeInventoryPrefix, namespace, name))
+	if liveErr != nil && !trace.IsNotFound(liveErr) {
+		return trace.Wrap(liveErr)
+	}
+	if inventoryErr != nil && !trace.IsNotFound(inventoryErr) {
+		return trace.Wrap(inventoryErr)
+	}
+	if trace.IsNotFound(liveErr) && trace.IsNotFound(inventoryErr) {
+		return trace.NotFound("node %q is not found", name)
+	}
+	return nil
 }
 
 // AppendDeleteNodeActions adds conditional actions to an atomic write to
@@ -295,6 +313,88 @@ func (s *PresenceService) GetNodes(ctx context.Context, namespace string) ([]typ
 	}
 
 	return servers, nil
+}
+
+// GetNodeInventory returns sanitized node inventory records in a namespace.
+func (s *PresenceService) GetNodeInventory(ctx context.Context, namespace string) ([]types.Server, error) {
+	if namespace == "" {
+		return nil, trace.BadParameter("missing namespace value")
+	}
+
+	startKey := backend.ExactKey(nodeInventoryPrefix, namespace)
+	result, err := s.GetRange(ctx, startKey, backend.RangeEnd(startKey), backend.NoLimit)
+	if err != nil {
+		return nil, trace.Wrap(err)
+	}
+	servers := make([]types.Server, len(result.Items))
+	for i, item := range result.Items {
+		server, err := unmarshalNodeInventory(item)
+		if err != nil {
+			return nil, trace.Wrap(err)
+		}
+		servers[i] = server
+	}
+	sort.Sort(services.SortedServers(servers))
+	return servers, nil
+}
+
+const (
+	nodeInventoryTTL     = 91 * 24 * time.Hour
+	nodeInventoryRefresh = 90 * 24 * time.Hour
+)
+
+// UpsertNodeInventory creates or refreshes a sanitized node inventory record.
+func (s *PresenceService) UpsertNodeInventory(ctx context.Context, server types.Server) error {
+	if server.GetNamespace() == "" {
+		server.SetNamespace(apidefaults.Namespace)
+	}
+	if err := types.ValidateNamespaceDefault(server.GetNamespace()); err != nil {
+		return trace.Wrap(err)
+	}
+
+	inventory := &types.ServerV2{
+		Kind:    types.KindNode,
+		Version: types.V2,
+		SubKind: server.GetSubKind(),
+		Metadata: types.Metadata{
+			Name:      server.GetName(),
+			Namespace: server.GetNamespace(),
+			Labels:    maps.Clone(server.GetAllLabels()),
+		},
+		Spec: types.ServerSpecV2{
+			Hostname: server.GetHostname(),
+		},
+	}
+	value, err := utils.FastMarshal(inventory)
+	if err != nil {
+		return trace.Wrap(err)
+	}
+
+	key := backend.NewKey(nodeInventoryPrefix, inventory.GetNamespace(), inventory.GetName())
+	existing, err := s.Get(ctx, key)
+	if err == nil && bytes.Equal(existing.Value, value) && existing.Expires.After(s.Clock().Now().UTC().Add(nodeInventoryRefresh)) {
+		return nil
+	}
+	if err != nil && !trace.IsNotFound(err) {
+		return trace.Wrap(err)
+	}
+
+	_, err = s.Put(ctx, backend.Item{
+		Key:     key,
+		Value:   value,
+		Expires: s.Clock().Now().UTC().Add(nodeInventoryTTL),
+	})
+	return trace.Wrap(err)
+}
+
+func unmarshalNodeInventory(item backend.Item) (types.Server, error) {
+	var server types.ServerV2
+	if err := utils.FastUnmarshal(item.Value, &server); err != nil {
+		return nil, trace.BadParameter("%s", err)
+	}
+	server.SetExpiry(item.Expires)
+	server.SetRevision(item.Revision)
+	return &server, nil
 }
 
 // UpsertNode registers node presence, permanently if TTL is 0 or for the
@@ -2080,6 +2180,7 @@ const (
 	trustedClustersPrefix        = "trustedclusters"
 	remoteClustersPrefix         = "remoteClusters"
 	nodesPrefix                  = "nodes"
+	nodeInventoryPrefix          = "node_inventory"
 	appsPrefix                   = "apps"
 	snowflakePrefix              = "snowflake"
 	samlIdPPrefix                = "saml_idp" //nolint:revive // Because we want this to be IdP.

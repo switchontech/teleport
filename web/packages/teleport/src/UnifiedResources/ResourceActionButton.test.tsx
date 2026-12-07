@@ -117,6 +117,31 @@ test('node hides root access request without the server capability', () => {
   ).not.toBeInTheDocument();
 });
 
+test('offline node has no connect action and regains it when live', () => {
+  const ctx = createTeleportContext();
+  const { rerender } = render(
+    <MemoryRouter initialEntries={['/web/cluster/cluster/resources']}>
+      <ContextProvider ctx={ctx}>
+        <ResourceActionButton resource={{ ...node, offline: true }} />
+      </ContextProvider>
+    </MemoryRouter>
+  );
+
+  expect(
+    screen.queryByRole('button', { name: 'Connect' })
+  ).not.toBeInTheDocument();
+
+  rerender(
+    <MemoryRouter initialEntries={['/web/cluster/cluster/resources']}>
+      <ContextProvider ctx={ctx}>
+        <ResourceActionButton resource={{ ...node, offline: false }} />
+      </ContextProvider>
+    </MemoryRouter>
+  );
+
+  expect(screen.getByRole('button', { name: 'Connect' })).toBeInTheDocument();
+});
+
 test('node hides root access request for requestable nodes', () => {
   renderNode({ canRequestRootAccess: true, requiresRequest: true });
 
@@ -165,7 +190,7 @@ test('node keeps permanent super-admin root in the connect login menu', async ()
 test('activation requires an explicit click to open root SSH', async () => {
   const user = userEvent.setup();
   const openNewTab = jest.spyOn(util, 'openNewTab').mockImplementation();
-  const ctx = renderNode({ canRequestRootAccess: true });
+  const view = renderNode({ canRequestRootAccess: true });
   jest.mocked(websession.renewSession).mockResolvedValue(new Date());
 
   await user.click(screen.getByRole('button', { name: 'Request root' }));
@@ -178,7 +203,7 @@ test('activation requires an explicit click to open root SSH', async () => {
       requestId: 'request-1',
     });
   });
-  expect(ctx.userService.refreshUserContext).toHaveBeenCalled();
+  expect(view.userService.refreshUserContext).toHaveBeenCalled();
   expect(openNewTab).not.toHaveBeenCalled();
 
   await user.click(screen.getByRole('button', { name: 'Open root SSH' }));

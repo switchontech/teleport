@@ -49,7 +49,20 @@ import (
 	"github.com/gravitational/teleport/lib/backend/memory"
 	"github.com/gravitational/teleport/lib/defaults"
 	iterstream "github.com/gravitational/teleport/lib/itertools/stream"
+	"github.com/gravitational/teleport/lib/utils"
 )
+
+type failingDeleteBackend struct {
+	backend.Backend
+	failKey backend.Key
+}
+
+func (b failingDeleteBackend) Delete(ctx context.Context, key backend.Key) error {
+	if key.String() == b.failKey.String() {
+		return trace.ConnectionProblem(fmt.Errorf("deleting %s", key), "backend unavailable")
+	}
+	return b.Backend.Delete(ctx, key)
+}
 
 // TestApplicationServersCRUD verifies backend operations on app servers.
 func TestApplicationServersCRUD(t *testing.T) {
@@ -559,6 +572,206 @@ func TestNodeCRUD(t *testing.T) {
 		require.NoError(t, err)
 		require.Empty(t, nodes)
 	})
+}
+
+func TestNodeInventory(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	clock := clockwork.NewFakeClock()
+	bk, err := memory.New(memory.Config{Clock: clock})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = bk.Close() })
+	presence := NewPresenceService(bk)
+
+	expires := clock.Now().UTC().Add(time.Hour)
+	node := &types.ServerV2{
+		Kind:    types.KindNode,
+		Version: types.V2,
+		SubKind: types.SubKindOpenSSHNode,
+		Scope:   "scope",
+		Metadata: types.Metadata{
+			Name:      "node1",
+			Namespace: apidefaults.Namespace,
+			Labels:    map[string]string{"static": "label"},
+			Revision:  "source-revision",
+			Expires:   &expires,
+		},
+		Spec: types.ServerSpecV2{
+			Addr:            "127.0.0.1:3022",
+			Hostname:        "node1",
+			CmdLabels:       map[string]types.CommandLabelV2{"dynamic": {Command: []string{"hostname"}, Result: "dynamic-label"}},
+			UseTunnel:       true,
+			Version:         "source-version",
+			PeerAddr:        "peer.example.com:3021",
+			ProxyIDs:        []string{"proxy"},
+			PublicAddrs:     []string{"public.example.com:443"},
+			RelayGroup:      "relay-group",
+			RelayIds:        []string{"relay"},
+			ImmutableLabels: map[string]string{"immutable": "label"},
+		},
+	}
+
+	require.NoError(t, presence.UpsertNodeInventory(ctx, node))
+	inventory, err := presence.GetNodeInventory(ctx, apidefaults.Namespace)
+	require.NoError(t, err)
+	require.Len(t, inventory, 1)
+	stored := inventory[0].(*types.ServerV2)
+	require.Equal(t, map[string]string{"static": "label", "dynamic": "dynamic-label", "immutable": "label"}, stored.GetLabels())
+	require.Equal(t, "node1", stored.Spec.Hostname)
+	require.Equal(t, types.SubKindOpenSSHNode, stored.GetSubKind())
+	require.Empty(t, stored.GetScope())
+	require.Empty(t, stored.Spec.Addr)
+	require.Empty(t, stored.Spec.CmdLabels)
+	require.Empty(t, stored.Spec.Rotation)
+	require.False(t, stored.Spec.UseTunnel)
+	require.Empty(t, stored.Spec.Version)
+	require.Empty(t, stored.Spec.PeerAddr)
+	require.Empty(t, stored.Spec.ProxyIDs)
+	require.Empty(t, stored.Spec.PublicAddrs)
+	require.Empty(t, stored.Spec.CloudMetadata)
+	require.Empty(t, stored.Spec.GitHub)
+	require.Empty(t, stored.Spec.RelayGroup)
+	require.Empty(t, stored.Spec.RelayIds)
+	require.Empty(t, stored.Spec.ComponentFeatures)
+	require.Empty(t, stored.Spec.ImmutableLabels)
+
+	key := backend.NewKey(nodeInventoryPrefix, apidefaults.Namespace, node.GetName())
+	item, err := bk.Get(ctx, key)
+	require.NoError(t, err)
+	require.Equal(t, clock.Now().UTC().Add(nodeInventoryTTL), item.Expires)
+	initialExpires := item.Expires
+	var raw types.ServerV2
+	require.NoError(t, utils.FastUnmarshal(item.Value, &raw))
+	require.Empty(t, raw.GetRevision())
+	require.True(t, raw.Expiry().IsZero())
+
+	clock.Advance(time.Hour)
+	node.Spec.Addr = "10.0.0.1:3022" // Address changes are deliberately not inventory changes.
+	require.NoError(t, presence.UpsertNodeInventory(ctx, node))
+	item, err = bk.Get(ctx, key)
+	require.NoError(t, err)
+	require.Equal(t, initialExpires, item.Expires)
+
+	node.Metadata.Labels["static"] = "changed"
+	require.NoError(t, presence.UpsertNodeInventory(ctx, node))
+	item, err = bk.Get(ctx, key)
+	require.NoError(t, err)
+	require.Equal(t, clock.Now().UTC().Add(nodeInventoryTTL), item.Expires)
+
+	clock.Advance(time.Hour)
+	node.Spec.Hostname = "renamed-node"
+	require.NoError(t, presence.UpsertNodeInventory(ctx, node))
+	item, err = bk.Get(ctx, key)
+	require.NoError(t, err)
+	require.Equal(t, clock.Now().UTC().Add(nodeInventoryTTL), item.Expires)
+
+	clock.Advance(time.Hour)
+	node.SubKind = ""
+	require.NoError(t, presence.UpsertNodeInventory(ctx, node))
+	item, err = bk.Get(ctx, key)
+	require.NoError(t, err)
+	require.Equal(t, clock.Now().UTC().Add(nodeInventoryTTL), item.Expires)
+
+	clock.Advance(24 * time.Hour)
+	require.NoError(t, presence.UpsertNodeInventory(ctx, node))
+	item, err = bk.Get(ctx, key)
+	require.NoError(t, err)
+	require.Equal(t, clock.Now().UTC().Add(nodeInventoryTTL), item.Expires)
+
+	clock.Advance(90 * 24 * time.Hour)
+	inventory, err = presence.GetNodeInventory(ctx, apidefaults.Namespace)
+	require.NoError(t, err)
+	require.Len(t, inventory, 1)
+	clock.Advance(24 * time.Hour)
+	inventory, err = presence.GetNodeInventory(ctx, apidefaults.Namespace)
+	require.NoError(t, err)
+	require.Empty(t, inventory)
+
+	node.SetExpiry(clock.Now().UTC().Add(time.Minute))
+	_, err = presence.UpsertNode(ctx, node)
+	require.NoError(t, err)
+	require.NoError(t, presence.UpsertNodeInventory(ctx, node))
+	clock.Advance(2 * time.Minute)
+	_, err = presence.GetNode(ctx, apidefaults.Namespace, node.GetName())
+	require.True(t, trace.IsNotFound(err))
+	inventory, err = presence.GetNodeInventory(ctx, apidefaults.Namespace)
+	require.NoError(t, err)
+	require.Len(t, inventory, 1)
+	require.NoError(t, presence.DeleteNode(ctx, apidefaults.Namespace, node.GetName()))
+	_, err = presence.GetNode(ctx, apidefaults.Namespace, node.GetName())
+	require.True(t, trace.IsNotFound(err))
+	inventory, err = presence.GetNodeInventory(ctx, apidefaults.Namespace)
+	require.NoError(t, err)
+	require.Empty(t, inventory)
+	require.True(t, trace.IsNotFound(presence.DeleteNode(ctx, apidefaults.Namespace, node.GetName())))
+
+	node.SetName("node2")
+	_, err = presence.UpsertNode(ctx, node)
+	require.NoError(t, err)
+	require.NoError(t, presence.UpsertNodeInventory(ctx, node))
+	require.NoError(t, presence.DeleteAllNodes(ctx, apidefaults.Namespace))
+	nodes, err := presence.GetNodes(ctx, apidefaults.Namespace)
+	require.NoError(t, err)
+	require.Empty(t, nodes)
+	inventory, err = presence.GetNodeInventory(ctx, apidefaults.Namespace)
+	require.NoError(t, err)
+	require.Empty(t, inventory)
+}
+
+func TestDeleteNodeReturnsBackendFailures(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	for _, tt := range []struct {
+		name    string
+		live    bool
+		failKey func(string) backend.Key
+	}{
+		{
+			name: "live node",
+			live: true,
+			failKey: func(name string) backend.Key {
+				return backend.NewKey(nodesPrefix, apidefaults.Namespace, name)
+			},
+		},
+		{
+			name: "node inventory",
+			failKey: func(name string) backend.Key {
+				return backend.NewKey(nodeInventoryPrefix, apidefaults.Namespace, name)
+			},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			bk, err := memory.New(memory.Config{})
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = bk.Close() })
+
+			const name = "node"
+			presence := NewPresenceService(failingDeleteBackend{Backend: bk, failKey: tt.failKey(name)})
+			node, err := types.NewServer(name, types.KindNode, types.ServerSpecV2{})
+			require.NoError(t, err)
+			_, err = presence.UpsertNode(ctx, node)
+			require.NoError(t, err)
+			require.NoError(t, presence.UpsertNodeInventory(ctx, node))
+
+			err = presence.DeleteNode(ctx, apidefaults.Namespace, name)
+			require.Error(t, err)
+			require.False(t, trace.IsNotFound(err))
+			liveKey := backend.NewKey(nodesPrefix, apidefaults.Namespace, name)
+			inventoryKey := backend.NewKey(nodeInventoryPrefix, apidefaults.Namespace, name)
+			if tt.live {
+				_, err = bk.Get(ctx, liveKey)
+				require.NoError(t, err)
+				_, err = bk.Get(ctx, inventoryKey)
+				require.True(t, trace.IsNotFound(err))
+			} else {
+				_, err = bk.Get(ctx, liveKey)
+				require.True(t, trace.IsNotFound(err))
+				_, err = bk.Get(ctx, inventoryKey)
+				require.NoError(t, err)
+			}
+		})
+	}
 }
 
 func TestListResources(t *testing.T) {

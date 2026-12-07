@@ -69,6 +69,7 @@ export function ResourceListItem({
     labels,
     requiresRequest = false,
     status,
+    offline,
   } = viewItem;
   const { description, resourceType, addr } = listViewProps;
 
@@ -152,7 +153,7 @@ export function ResourceListItem({
           css={`
             grid-area: icon;
             place-self: center center;
-            opacity: ${requiresRequest ? '0.5' : '1'};
+            opacity: ${requiresRequest || offline ? '0.5' : '1'};
           `}
         />
 
@@ -174,6 +175,11 @@ export function ResourceListItem({
             <HoverTooltip tipContent={name} showOnlyOnOverflow>
               <Flex alignItems="center" gap={2}>
                 <Name>{name}</Name>
+                {offline && (
+                  <Text typography="body3" color="text.disabled">
+                    Offline
+                  </Text>
+                )}
                 {(typeof showResourceSelectedIcon === 'function'
                   ? showResourceSelectedIcon(labels)
                   : showResourceSelectedIcon) && <ResourceSelectedIcon />}

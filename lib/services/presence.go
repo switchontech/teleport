@@ -48,6 +48,15 @@ type NodesGetter interface {
 	GetNodes(ctx context.Context, namespace string) ([]types.Server, error)
 }
 
+// KindNodeInventory is an internal watch kind for sanitized, durable node
+// inventory. It is deliberately distinct from live node presence.
+const KindNodeInventory = "node_inventory"
+
+// NodeInventoryGetter gets the sanitized node inventory maintained by Auth.
+type NodeInventoryGetter interface {
+	GetNodeInventory(ctx context.Context, namespace string) ([]types.Server, error)
+}
+
 // DatabaseServersGetter is a service that gets database servers.
 type DatabaseServersGetter interface {
 	// GetDatabaseServers returns all registered database proxy servers.
@@ -207,6 +216,10 @@ type Presence interface {
 type PresenceInternal interface {
 	Presence
 	InventoryInternal
+
+	NodeInventoryGetter
+	// UpsertNodeInventory creates or updates a sanitized node inventory record.
+	UpsertNodeInventory(ctx context.Context, server types.Server) error
 
 	UpsertHostUserInteractionTime(ctx context.Context, name string, loginTime time.Time) error
 	GetHostUserInteractionTime(ctx context.Context, name string) (time.Time, error)

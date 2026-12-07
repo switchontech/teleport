@@ -7669,6 +7669,205 @@ func TestListUnifiedResources_WithPinnedResources(t *testing.T) {
 	require.Equal(t, "tifa", resp.Resources[0].GetNode().GetHostname())
 }
 
+func TestListUnifiedResources_NodeInventory(t *testing.T) {
+	ctx := context.Background()
+	srv := newTestTLSServer(t, withCacheEnabled(true), withScopesFeatures(scopes.Features{Enabled: true}))
+	require.Eventually(t, srv.Auth().UnifiedResourceCache.IsInitialized, 5*time.Second, 10*time.Millisecond)
+
+	newNode := func(name, hostname, team string) types.Server {
+		node, err := types.NewServerWithLabels(name, types.KindNode, types.ServerSpecV2{Hostname: hostname}, map[string]string{"name": name, "team": team})
+		require.NoError(t, err)
+		return node
+	}
+	live := newNode("live", "live-host", "allowed")
+	offline := newNode("offline", "offline-host", "allowed")
+	denied := newNode("denied", "denied-host", "denied")
+	_, err := srv.Auth().UpsertNode(ctx, live)
+	require.NoError(t, err)
+	require.NoError(t, srv.Auth().Services.UpsertNodeInventory(ctx, offline))
+	require.NoError(t, srv.Auth().Services.UpsertNodeInventory(ctx, denied))
+
+	admin, _, err := authtest.CreateUserAndRole(srv.Auth(), "inventory-admin", nil, nil)
+	require.NoError(t, err)
+	adminClient, err := srv.NewClient(authtest.TestUser(admin.GetName()))
+	require.NoError(t, err)
+
+	list := func(req *proto.ListUnifiedResourcesRequest) *proto.ListUnifiedResourcesResponse {
+		resp, err := adminClient.ListUnifiedResources(ctx, req)
+		require.NoError(t, err)
+		return resp
+	}
+	require.Eventually(t, func() bool {
+		return len(list(&proto.ListUnifiedResourcesRequest{Kinds: []string{types.KindNode}, IncludeOfflineNodes: true}).Resources) == 3
+	}, 5*time.Second, 10*time.Millisecond)
+
+	// The default request remains live-only, while the opt-in result keeps the
+	// current live record and marks inventory-only records offline.
+	defaultResp := list(&proto.ListUnifiedResourcesRequest{Kinds: []string{types.KindNode}})
+	require.Len(t, defaultResp.Resources, 1)
+	require.Equal(t, "live", defaultResp.Resources[0].GetNode().GetName())
+	resp := list(&proto.ListUnifiedResourcesRequest{Kinds: []string{types.KindNode}, IncludeOfflineNodes: true, SortBy: types.SortBy{Field: types.ResourceMetadataName}})
+	require.Len(t, resp.Resources, 3)
+	byName := make(map[string]*proto.PaginatedResource, len(resp.Resources))
+	for _, resource := range resp.Resources {
+		byName[resource.GetNode().GetName()] = resource
+	}
+	require.False(t, byName["live"].Offline)
+	require.Equal(t, "live-host", byName["live"].GetNode().GetHostname())
+	require.True(t, byName["offline"].Offline)
+	require.True(t, byName["denied"].Offline)
+	require.NoError(t, srv.Auth().UpsertUserPreferences(ctx, admin.GetName(), &userpreferencesv1.UserPreferences{
+		ClusterPreferences: &userpreferencesv1.ClusterUserPreferences{PinnedResources: &userpreferencesv1.PinnedResourcesUserPreferences{
+			ResourceIds: []string{"offline-host/offline/node", "live-host/live/node"},
+		}},
+	}))
+	var pinnedAndSorted *proto.ListUnifiedResourcesResponse
+	require.Eventually(t, func() bool {
+		pinnedAndSorted = list(&proto.ListUnifiedResourcesRequest{
+			Kinds:               []string{types.KindNode},
+			IncludeOfflineNodes: true,
+			PinnedOnly:          true,
+			SortBy:              types.SortBy{Field: types.ResourceMetadataName},
+		})
+		return len(pinnedAndSorted.Resources) == 2
+	}, 5*time.Second, 10*time.Millisecond)
+	require.Equal(t, []string{"live", "offline"}, []string{
+		pinnedAndSorted.Resources[0].GetNode().GetName(),
+		pinnedAndSorted.Resources[1].GetNode().GetName(),
+	})
+	require.False(t, pinnedAndSorted.Resources[0].Offline)
+	require.True(t, pinnedAndSorted.Resources[1].Offline)
+
+	for _, kinds := range [][]string{nil, {types.KindNode, types.KindDatabase}} {
+		mixed := list(&proto.ListUnifiedResourcesRequest{Kinds: kinds, IncludeOfflineNodes: true})
+		require.Len(t, mixed.Resources, 3, "kinds %v", kinds)
+	}
+	_, err = adminClient.ListUnifiedResources(ctx, &proto.ListUnifiedResourcesRequest{Kinds: []string{types.KindDatabase}, IncludeOfflineNodes: true})
+	require.True(t, trace.IsBadParameter(err))
+
+	requester, role, err := authtest.CreateUserAndRole(srv.Auth(), "inventory-requester", []string{"requester"}, nil)
+	require.NoError(t, err)
+	role.SetNodeLabels(types.Allow, types.Labels{"name": {"live"}})
+	role.SetSearchAsRoles(types.Allow, []string{"inventory-search-as"})
+	_, err = srv.Auth().UpsertRole(ctx, role)
+	require.NoError(t, err)
+	searchAsRole := services.RoleForUser(requester)
+	searchAsRole.SetName("inventory-search-as")
+	searchAsRole.SetNodeLabels(types.Allow, types.Labels{"name": {"offline"}})
+	searchAsRole.SetLogins(types.Allow, []string{"requester"})
+	_, err = srv.Auth().UpsertRole(ctx, searchAsRole)
+	require.NoError(t, err)
+	requesterClient, err := srv.NewClient(authtest.TestUser(requester.GetName()))
+	require.NoError(t, err)
+
+	// The denied inventory node cannot be inferred through searches, pins, or a
+	// page cursor. Search-as still marks the allowed offline node requestable.
+	request := &proto.ListUnifiedResourcesRequest{
+		Kinds:               []string{types.KindNode},
+		IncludeOfflineNodes: true,
+		IncludeRequestable:  true,
+		UseSearchAsRoles:    true,
+		SortBy:              types.SortBy{Field: types.ResourceMetadataName},
+	}
+	require.Eventually(t, func() bool {
+		resp, err := requesterClient.ListUnifiedResources(ctx, request)
+		return err == nil && len(resp.Resources) == 2
+	}, 5*time.Second, 10*time.Millisecond)
+	resp, err = requesterClient.ListUnifiedResources(ctx, request)
+	require.NoError(t, err)
+	byName = make(map[string]*proto.PaginatedResource, len(resp.Resources))
+	for _, resource := range resp.Resources {
+		byName[resource.GetNode().GetName()] = resource
+	}
+	require.NotContains(t, byName, "denied")
+	require.False(t, byName["live"].RequiresRequest)
+	require.True(t, byName["offline"].RequiresRequest)
+
+	resp, err = requesterClient.ListUnifiedResources(ctx, &proto.ListUnifiedResourcesRequest{
+		Kinds:               []string{types.KindNode},
+		IncludeOfflineNodes: true,
+		SearchKeywords:      []string{"denied"},
+		Limit:               1,
+	})
+	require.NoError(t, err)
+	require.Empty(t, resp.Resources)
+	require.Empty(t, resp.NextKey)
+
+	resp, err = requesterClient.ListUnifiedResources(ctx, &proto.ListUnifiedResourcesRequest{
+		Kinds:               []string{types.KindNode},
+		IncludeOfflineNodes: true,
+		UseSearchAsRoles:    true,
+		PredicateExpression: `labels.team == "allowed"`,
+		Limit:               1,
+		SortBy:              types.SortBy{Field: types.ResourceMetadataName},
+	})
+	require.NoError(t, err)
+	require.Len(t, resp.Resources, 1)
+	require.NotEmpty(t, resp.NextKey)
+	secondPage, err := requesterClient.ListUnifiedResources(ctx, &proto.ListUnifiedResourcesRequest{
+		Kinds:               []string{types.KindNode},
+		IncludeOfflineNodes: true,
+		UseSearchAsRoles:    true,
+		PredicateExpression: `labels.team == "allowed"`,
+		Limit:               1,
+		StartKey:            resp.NextKey,
+		SortBy:              types.SortBy{Field: types.ResourceMetadataName},
+	})
+	require.NoError(t, err)
+	require.Len(t, secondPage.Resources, 1)
+	require.Empty(t, secondPage.NextKey)
+
+	require.NoError(t, srv.Auth().UpsertUserPreferences(ctx, requester.GetName(), &userpreferencesv1.UserPreferences{
+		ClusterPreferences: &userpreferencesv1.ClusterUserPreferences{PinnedResources: &userpreferencesv1.PinnedResourcesUserPreferences{
+			ResourceIds: []string{"offline-host/offline/node", "denied-host/denied/node"},
+		}},
+	}))
+	var pinned *proto.ListUnifiedResourcesResponse
+	require.Eventually(t, func() bool {
+		var err error
+		pinned, err = requesterClient.ListUnifiedResources(ctx, &proto.ListUnifiedResourcesRequest{
+			Kinds:               []string{types.KindNode},
+			IncludeOfflineNodes: true,
+			PinnedOnly:          true,
+			UseSearchAsRoles:    true,
+		})
+		return err == nil && len(pinned.Resources) == 1
+	}, 5*time.Second, 10*time.Millisecond)
+	require.Len(t, pinned.Resources, 1)
+	require.Equal(t, "offline", pinned.Resources[0].GetNode().GetName())
+	require.True(t, pinned.Resources[0].Offline)
+
+	const scope = "/inventory-scope"
+	scopedAccess := srv.Auth().ScopedAccess()
+	scopedRole, err := scopedAccess.CreateScopedRole(ctx, &scopedaccessv1.CreateScopedRoleRequest{Role: &scopedaccessv1.ScopedRole{
+		Kind:     scopedaccess.KindScopedRole,
+		Version:  types.V1,
+		Metadata: &headerv1.Metadata{Name: "inventory-role"},
+		Scope:    scope,
+		Spec:     &scopedaccessv1.ScopedRoleSpec{AssignableScopes: []string{scope}},
+	}})
+	require.NoError(t, err)
+	scopedUser, err := authtest.CreateUser(ctx, srv.Auth(), "inventory-scoped")
+	require.NoError(t, err)
+	assignment, err := scopedAccess.CreateScopedRoleAssignment(ctx, &scopedaccessv1.CreateScopedRoleAssignmentRequest{Assignment: &scopedaccessv1.ScopedRoleAssignment{
+		Kind:     scopedaccess.KindScopedRoleAssignment,
+		SubKind:  scopedaccess.SubKindDynamic,
+		Version:  types.V1,
+		Metadata: &headerv1.Metadata{Name: uuid.NewString()},
+		Scope:    scope,
+		Spec: &scopedaccessv1.ScopedRoleAssignmentSpec{
+			User:        scopedUser.GetName(),
+			Assignments: []*scopedaccessv1.Assignment{{Role: scopedRole.GetRole().GetMetadata().GetName(), Scope: scope}},
+		},
+	}})
+	require.NoError(t, err)
+	waitForSRACache(t, srv, assignment)
+	scopedClient, err := srv.NewClient(authtest.TestScopedUser(scopedUser.GetName(), scope))
+	require.NoError(t, err)
+	_, err = scopedClient.ListUnifiedResources(ctx, &proto.ListUnifiedResourcesRequest{Kinds: []string{types.KindNode}, IncludeOfflineNodes: true})
+	require.True(t, trace.IsAccessDenied(err))
+}
+
 // TestListUnifiedResources_WithSearch will generate multiple resources
 // and filter by a search query
 func TestListUnifiedResources_WithSearch(t *testing.T) {
@@ -8830,10 +9029,17 @@ func TestUpsertNode(t *testing.T) {
 		shouldErr   bool
 	}{
 		{
-			name:        "unscoped - bypasses node ID check",
+			name:        "unscoped - matching ID allowed",
+			callerScope: "",
+			nodeName:    nodeName,
+			nodeScope:   "",
+		},
+		{
+			name:        "unscoped - mismatched ID denied",
 			callerScope: "",
 			nodeName:    otherID,
 			nodeScope:   "",
+			shouldErr:   true,
 		},
 		{
 			name:        "scoped - matching ID and scope allowed",
@@ -11959,6 +12165,23 @@ func TestWatchAllCacheKinds(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestServerWithRolesRejectsNodeInventoryWatch(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	srv := newTestTLSServer(t)
+	server := serverWithAllowRules(t, srv.AuthServer, []types.Rule{{
+		Resources: []string{types.Wildcard},
+		Verbs:     []string{types.VerbRead},
+	}})
+	watch := types.Watch{Kinds: []types.WatchKind{{Kind: services.KindNodeInventory}}}
+
+	_, err := server.NewWatcher(ctx, watch)
+	require.True(t, trace.IsAccessDenied(err))
+	_, err = server.NewStream(ctx, watch)
+	require.True(t, trace.IsAccessDenied(err))
 }
 
 func collectWatchKind(kinds []types.WatchKind) []string {

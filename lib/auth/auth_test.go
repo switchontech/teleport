@@ -113,6 +113,17 @@ type testPackOptions struct {
 	ScopesFeatures scopes.Features
 }
 
+type inventoryReadFailBackend struct {
+	backend.Backend
+}
+
+func (b inventoryReadFailBackend) Get(ctx context.Context, key backend.Key) (*backend.Item, error) {
+	if key.HasPrefix(backend.ExactKey("node_inventory")) {
+		return nil, trace.ConnectionProblem(errors.New("node inventory is unavailable"), "getting node inventory")
+	}
+	return b.Backend.Get(ctx, key)
+}
+
 func newTestPack(ctx context.Context, opts testPackOptions) (p testPack, err error) {
 	p.bk, err = memory.New(memory.Config{})
 	if err != nil {
@@ -173,7 +184,7 @@ func newTestPack(ctx context.Context, opts testPackOptions) (p testPack, err err
 		Clock: p.a.GetClock(),
 		ResourceWatcherConfig: services.ResourceWatcherConfig{
 			Component: teleport.ComponentAuth,
-			Client:    p.a,
+			Client:    p.a.Services,
 		},
 		ResourceGetter: p.a,
 	})
@@ -248,6 +259,27 @@ func newAuthSuite(t *testing.T) *testPack {
 	})
 
 	return &s
+}
+
+func TestUpsertNodeInventoryReadFailureIsBestEffort(t *testing.T) {
+	s := newAuthSuite(t)
+	inventoryBackend, err := memory.New(memory.Config{})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, inventoryBackend.Close()) })
+	s.a.Services.PresenceInternal = local.NewPresenceService(inventoryReadFailBackend{Backend: inventoryBackend})
+
+	node := &types.ServerV2{
+		Kind:     types.KindNode,
+		Version:  types.V2,
+		Metadata: types.Metadata{Name: "node"},
+		Spec:     types.ServerSpecV2{Hostname: "node"},
+	}
+	require.NoError(t, node.CheckAndSetDefaults())
+
+	_, err = s.a.UpsertNode(t.Context(), node)
+	require.NoError(t, err)
+	_, err = s.a.Services.GetNode(t.Context(), apidefaults.Namespace, node.GetName())
+	require.NoError(t, err)
 }
 
 func TestMain(m *testing.M) {

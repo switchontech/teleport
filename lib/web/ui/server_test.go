@@ -19,6 +19,7 @@
 package ui
 
 import (
+	"encoding/json"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -30,6 +31,45 @@ import (
 	"github.com/gravitational/teleport/lib/services"
 	"github.com/gravitational/teleport/lib/ui"
 )
+
+func TestServerOfflineJSON(t *testing.T) {
+	t.Parallel()
+
+	live, err := json.Marshal(Server{})
+	require.NoError(t, err)
+	assert.NotContains(t, string(live), `"offline"`)
+
+	offline, err := json.Marshal(Server{Offline: true})
+	require.NoError(t, err)
+	assert.Contains(t, string(offline), `"offline":true`)
+}
+
+func TestMakeServerEICAWSMetadata(t *testing.T) {
+	t.Parallel()
+
+	server, err := types.NewNode("eice", types.SubKindOpenSSHEICENode, types.ServerSpecV2{
+		Hostname: "eice",
+		Addr:     "10.0.0.1:22",
+		CloudMetadata: &types.CloudMetadata{AWS: &types.AWSInfo{
+			AccountID:   "123456789012",
+			InstanceID:  "i-123",
+			Region:      "us-east-1",
+			VPCID:       "vpc-123",
+			Integration: "integration",
+			SubnetID:    "subnet-123",
+		}},
+	}, nil)
+	require.NoError(t, err)
+
+	require.Equal(t, &AWSMetadata{
+		AccountID:   "123456789012",
+		InstanceID:  "i-123",
+		Region:      "us-east-1",
+		VPCID:       "vpc-123",
+		Integration: "integration",
+		SubnetID:    "subnet-123",
+	}, MakeServer("cluster", server, nil, false).AWS)
+}
 
 func TestStripProtocolAndPort(t *testing.T) {
 	t.Parallel()

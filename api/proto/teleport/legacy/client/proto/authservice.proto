@@ -2327,6 +2327,8 @@ message PaginatedResource {
   // RequiresRequest indicates if a resource requires an access request to access. Only populated with requests
   // that IncludeRequestable.
   bool RequiresRequest = 14 [(gogoproto.jsontag) = "requires_request,omitempty"];
+  // Offline indicates that a node is present in offline inventory only.
+  bool Offline = 17 [(gogoproto.jsontag) = "offline,omitempty"];
 
   reserved 4;
   reserved "KubeService";
@@ -2373,6 +2375,8 @@ message ListUnifiedResourcesRequest {
   // IncludeLogins indicates that the response should include a users allowed logins
   // for all returned resources.
   bool IncludeLogins = 12 [(gogoproto.jsontag) = "include_logins,omitempty"];
+  // IncludeOfflineNodes includes offline inventory nodes when nodes are among the requested resource kinds.
+  bool IncludeOfflineNodes = 13 [(gogoproto.jsontag) = "include_offline_nodes,omitempty"];
   // IncludeRequestable indicates that the response should include resources that the user must request access to.
   bool IncludeRequestable = 14 [(gogoproto.jsontag) = "include_proto,omitempty"];
 }

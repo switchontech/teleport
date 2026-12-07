@@ -2552,7 +2552,7 @@ func (process *TeleportProcess) initAuthService() error {
 			QueueSize:    defaults.UnifiedResourcesQueueSize,
 			Component:    teleport.ComponentUnifiedResource,
 			Logger:       process.logger.With(teleport.ComponentKey, teleport.ComponentUnifiedResource),
-			Client:       authServer,
+			Client:       authServer.Services,
 			MaxStaleness: time.Minute,
 		},
 		ResourceGetter: authServer,

@@ -52,7 +52,7 @@ import (
 
 type client struct {
 	bk backend.Backend
-	services.Presence
+	services.PresenceInternal
 	services.WindowsDesktops
 	services.SAMLIdPServiceProviders
 	services.GitServers
@@ -77,12 +77,34 @@ func newClient(t *testing.T) *client {
 
 	return &client{
 		bk:                      bk,
-		Presence:                local.NewPresenceService(bk),
+		PresenceInternal:        local.NewPresenceService(bk),
 		WindowsDesktops:         local.NewWindowsDesktopService(bk),
 		SAMLIdPServiceProviders: samlService,
 		Events:                  local.NewEventsService(bk),
 		GitServers:              gitService,
 		IdentityCenterAccounts:  icService,
+	}
+}
+
+func TestMakePaginatedResourcesPreservesOffline(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		offline bool
+	}{
+		{name: "live"},
+		{name: "offline", offline: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			resources, err := services.MakePaginatedResources(types.KindNode, []types.ResourceWithLabels{
+				&types.EnrichedResource{
+					ResourceWithLabels: &types.ServerV2{},
+					Offline:            tt.offline,
+				},
+			}, nil)
+			require.NoError(t, err)
+			require.Len(t, resources, 1)
+			assert.Equal(t, tt.offline, resources[0].Offline)
+		})
 	}
 }
 
@@ -233,6 +255,202 @@ func TestUnifiedResourceWatcher(t *testing.T) {
 		// Ignore order.
 		cmpopts.SortSlices(func(a, b types.ResourceWithLabels) bool { return a.GetName() < b.GetName() }),
 	))
+}
+
+func TestUnifiedResourceCacheNodeInventory(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	clt := newClient(t)
+	inventory := newNodeServer(t, "inventory-only", "inventory-host", "127.0.0.1:22", false)
+	require.NoError(t, clt.UpsertNodeInventory(ctx, inventory))
+
+	cache, err := services.NewUnifiedResourceCache(ctx, services.UnifiedResourceCacheConfig{
+		ResourceWatcherConfig: services.ResourceWatcherConfig{
+			Component: teleport.ComponentUnifiedResource,
+			Client:    clt,
+		},
+		ResourceGetter: clt,
+	})
+	require.NoError(t, err)
+	require.Eventually(t, cache.IsInitialized, 5*time.Second, 10*time.Millisecond)
+
+	collect := func() []*types.EnrichedResource {
+		var resources []*types.EnrichedResource
+		for resource, err := range cache.NodesWithInventory(ctx, services.UnifiedResourcesIterateParams{}) {
+			require.NoError(t, err)
+			resources = append(resources, resource)
+		}
+		return resources
+	}
+
+	resources := collect()
+	require.Len(t, resources, 1)
+	require.True(t, resources[0].Offline)
+	require.Equal(t, "inventory-only", resources[0].GetName())
+	require.Zero(t, resources[0].Expiry())
+	require.Empty(t, resources[0].GetRevision())
+	pinned, err := cache.GetNodesWithInventoryByIDs(ctx, []string{"inventory-host/inventory-only/node"}, func(*types.EnrichedResource) (bool, error) {
+		return true, nil
+	})
+	require.NoError(t, err)
+	require.Len(t, pinned, 1)
+	require.True(t, pinned[0].Offline)
+
+	for node, err := range cache.Nodes(ctx, services.UnifiedResourcesIterateParams{}) {
+		require.NoError(t, err)
+		require.Failf(t, "unexpected default node", "%v", node.GetName())
+	}
+	defaultResources, err := cache.GetUnifiedResources(ctx)
+	require.NoError(t, err)
+	require.Empty(t, defaultResources)
+
+	live := newNodeServer(t, "inventory-only", "live-host", "127.0.0.1:22", false)
+	_, err = clt.UpsertNode(ctx, live)
+	require.NoError(t, err)
+	require.Eventually(t, func() bool {
+		resources := collect()
+		if len(resources) != 1 {
+			return false
+		}
+		server, ok := resources[0].ResourceWithLabels.(types.Server)
+		return ok && !resources[0].Offline && server.GetHostname() == "live-host"
+	}, 5*time.Second, 10*time.Millisecond)
+	require.Eventually(t, func() bool {
+		pinned, err := cache.GetNodesWithInventoryByIDs(ctx, []string{"inventory-host/inventory-only/node"}, func(*types.EnrichedResource) (bool, error) {
+			return true, nil
+		})
+		if err != nil || len(pinned) != 1 {
+			return false
+		}
+		node, ok := pinned[0].ResourceWithLabels.(types.Server)
+		return ok && !pinned[0].Offline && node.GetHostname() == "live-host"
+	}, 5*time.Second, 10*time.Millisecond)
+
+	require.NoError(t, clt.bk.Delete(ctx, backend.NewKey("node_inventory", defaults.Namespace, inventory.GetName())))
+	require.Eventually(t, func() bool {
+		resources := collect()
+		return len(resources) == 1 && !resources[0].Offline
+	}, 5*time.Second, 10*time.Millisecond)
+}
+
+func TestUnifiedResourceCacheNodeInventoryCursor(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	clt := newClient(t)
+	for _, name := range []string{"node-a", "node-b", "node-c"} {
+		require.NoError(t, clt.UpsertNodeInventory(ctx, newNodeServer(t, name, name, "127.0.0.1:22", false)))
+	}
+
+	cache, err := services.NewUnifiedResourceCache(ctx, services.UnifiedResourceCacheConfig{
+		ResourceWatcherConfig: services.ResourceWatcherConfig{
+			Component: teleport.ComponentUnifiedResource,
+			Client:    clt,
+		},
+		ResourceGetter: clt,
+	})
+	require.NoError(t, err)
+	require.Eventually(t, cache.IsInitialized, 5*time.Second, 10*time.Millisecond)
+
+	req := &proto.ListUnifiedResourcesRequest{Limit: 1, SortBy: types.SortBy{Field: services.SortByName}}
+	var names []string
+	for {
+		page, next, err := cache.IterateNodesWithInventory(ctx, func(resource *types.EnrichedResource) (bool, error) {
+			require.True(t, resource.Offline)
+			return true, nil
+		}, req)
+		require.NoError(t, err)
+		for _, resource := range page {
+			names = append(names, resource.GetName())
+		}
+		if next == "" {
+			break
+		}
+		req.StartKey = next
+	}
+	require.Equal(t, []string{"node-a", "node-b", "node-c"}, names)
+}
+
+func TestUnifiedResourceCacheNodeInventorySortByKind(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	clt := newClient(t)
+	require.NoError(t, clt.UpsertNodeInventory(ctx, newNodeServer(t, "alpha-offline", "alpha-offline", "127.0.0.1:22", false)))
+	_, err := clt.UpsertNode(ctx, newNodeServer(t, "zeta-live", "zeta-live", "127.0.0.1:22", false))
+	require.NoError(t, err)
+
+	cache, err := services.NewUnifiedResourceCache(ctx, services.UnifiedResourceCacheConfig{
+		ResourceWatcherConfig: services.ResourceWatcherConfig{
+			Component: teleport.ComponentUnifiedResource,
+			Client:    clt,
+		},
+		ResourceGetter: clt,
+	})
+	require.NoError(t, err)
+	require.Eventually(t, cache.IsInitialized, 5*time.Second, 10*time.Millisecond)
+	resources, _, err := cache.IterateNodesWithInventory(ctx, func(resource *types.EnrichedResource) (bool, error) {
+		return true, nil
+	}, &proto.ListUnifiedResourcesRequest{SortBy: types.SortBy{Field: services.SortByKind}})
+	require.NoError(t, err)
+	require.Len(t, resources, 2)
+	require.Equal(t, []string{"alpha-offline", "zeta-live"}, []string{resources[0].GetName(), resources[1].GetName()})
+	require.True(t, resources[0].Offline)
+	require.False(t, resources[1].Offline)
+}
+
+func TestUnifiedResourceCacheMixedResourcesWithNodeInventory(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	clt := newClient(t)
+	require.NoError(t, clt.UpsertNodeInventory(ctx, newNodeServer(t, "offline-node", "offline-node", "127.0.0.1:22", false)))
+	app, err := types.NewAppServerV3(types.Metadata{Name: "live-app"}, types.AppServerSpecV3{
+		HostID: "live-app-host",
+		App:    newApp(t, "live-app"),
+	})
+	require.NoError(t, err)
+	_, err = clt.UpsertApplicationServer(ctx, app)
+	require.NoError(t, err)
+
+	cache, err := services.NewUnifiedResourceCache(ctx, services.UnifiedResourceCacheConfig{
+		ResourceWatcherConfig: services.ResourceWatcherConfig{Component: teleport.ComponentUnifiedResource, Client: clt},
+		ResourceGetter:        clt,
+	})
+	require.NoError(t, err)
+	require.Eventually(t, cache.IsInitialized, 5*time.Second, 10*time.Millisecond)
+
+	req := &proto.ListUnifiedResourcesRequest{
+		Kinds:  []string{types.KindNode, types.KindApp},
+		Limit:  1,
+		SortBy: types.SortBy{Field: services.SortByName},
+	}
+	var resources []types.ResourceWithLabels
+	for {
+		page, next, err := cache.IterateUnifiedResourcesWithNodeInventory(ctx, func(types.ResourceWithLabels) (bool, error) {
+			return true, nil
+		}, req)
+		require.NoError(t, err)
+		resources = append(resources, page...)
+		if next == "" {
+			break
+		}
+		req.StartKey = next
+	}
+	require.Len(t, resources, 2)
+	require.IsType(t, &types.AppServerV3{}, resources[0])
+	offline, ok := resources[1].(*types.EnrichedResource)
+	require.True(t, ok)
+	require.True(t, offline.Offline)
+	require.Equal(t, "offline-node", offline.GetName())
+
+	pinned, err := cache.GetUnifiedResourcesWithNodeInventoryByIDs(ctx, []string{
+		"offline-node/offline-node/node",
+		"live-app/app",
+	}, func(types.ResourceWithLabels) (bool, error) { return true, nil })
+	require.NoError(t, err)
+	require.Len(t, pinned, 2)
 }
 
 func TestUnifiedResourceCacheIterateResources(t *testing.T) {

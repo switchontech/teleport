@@ -31,6 +31,7 @@ export default function makeNode(json: any): Node {
     sshLogins,
     aws,
     requiresRequest,
+    offline,
   } = json;
 
   return {
@@ -43,6 +44,7 @@ export default function makeNode(json: any): Node {
     addr,
     tunnel,
     requiresRequest,
+    offline: offline ?? false,
     sshLogins: sshLogins ?? [],
     awsMetadata: aws ? makeAwsMetadata(aws) : undefined,
   };

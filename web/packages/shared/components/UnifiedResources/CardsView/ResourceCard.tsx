@@ -85,6 +85,7 @@ export function ResourceCard({
     labels,
     requiresRequest,
     status,
+    offline,
   } = viewItem;
   const { primaryDesc, secondaryDesc } = cardViewProps;
 
@@ -243,7 +244,7 @@ export function ResourceCard({
             height="45px"
             ml={2}
             css={`
-              opacity: ${requiresRequest ? '0.5' : '1'};
+              opacity: ${requiresRequest || offline ? '0.5' : '1'};
             `}
           />
           {/* MinWidth is important to prevent descriptions from overflowing. */}
@@ -254,6 +255,11 @@ export function ResourceCard({
                   <Text typography="body1">{name}</Text>
                 </HoverTooltip>
               </SingleLineBox>
+              {offline && (
+                <Text typography="body3" color="text.disabled">
+                  Offline
+                </Text>
+              )}
               {visibleInputFields.copy && hovered && (
                 <CopyButton value={name} />
               )}

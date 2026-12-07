@@ -1087,19 +1087,19 @@ func (a *ServerWithRoles) UpsertNode(ctx context.Context, s types.Server) (*type
 		if nodeScope != agentScope {
 			return nil, trace.AccessDenied("node scope %q does not match agent identity scope %q", nodeScope, agentScope)
 		}
+	}
 
-		if a.hasBuiltinRole(types.RoleNode) {
-			clusterName, err := a.GetDomainName(ctx)
-			if err != nil {
-				return nil, trace.Wrap(err)
-			}
-			callerID, err := ExtractHostID(a.context.User.GetName(), clusterName)
-			if err != nil {
-				return nil, trace.AccessDenied("access denied")
-			}
-			if s.GetName() != callerID {
-				return nil, trace.AccessDenied("node ID %q does not match agent identity ID %q", s.GetName(), callerID)
-			}
+	if a.hasBuiltinRole(types.RoleNode) {
+		clusterName, err := a.GetDomainName(ctx)
+		if err != nil {
+			return nil, trace.Wrap(err)
+		}
+		callerID, err := ExtractHostID(a.context.User.GetName(), clusterName)
+		if err != nil {
+			return nil, trace.AccessDenied("access denied")
+		}
+		if s.GetName() != callerID {
+			return nil, trace.AccessDenied("node ID %q does not match agent identity ID %q", s.GetName(), callerID)
 		}
 	}
 
@@ -1303,6 +1303,9 @@ func (a *ServerWithRoles) hasWatchPermissionForKind(
 	ctx context.Context,
 	kind types.WatchKind,
 ) error {
+	if kind.Kind == services.KindNodeInventory {
+		return trace.AccessDenied("watching internal kind %q is not permitted", kind.Kind)
+	}
 
 	verb := types.VerbRead
 	switch kind.Kind {
@@ -1498,6 +1501,26 @@ func (l *unifiedResourceLister) getAllowedLogins(resource services.AccessCheckab
 	}
 }
 
+func sortPinnedResourcesWithNodeInventory(resources types.ResourcesWithLabels, sortBy types.SortBy) error {
+	plain := make(types.ResourcesWithLabels, len(resources))
+	byID := make(map[string]types.ResourceWithLabels, len(resources))
+	for i, resource := range resources {
+		unwrapped := resource
+		if enriched, ok := resource.(*types.EnrichedResource); ok {
+			unwrapped = enriched.ResourceWithLabels
+		}
+		plain[i] = unwrapped
+		byID[unwrapped.GetKind()+"\x00"+unwrapped.GetName()] = resource
+	}
+	if err := plain.SortByCustom(sortBy); err != nil {
+		return trace.Wrap(err)
+	}
+	for i, resource := range plain {
+		resources[i] = byID[resource.GetKind()+"\x00"+resource.GetName()]
+	}
+	return nil
+}
+
 func (a *ServerWithRoles) checkAction(namespace, resourceKind string, verb string, extraVerbs ...string) error {
 	switch resourceKind {
 	case types.KindIdentityCenterAccount, types.KindIdentityCenterAccountAssignment:
@@ -1574,6 +1597,15 @@ func (a *ServerWithRoles) ListUnifiedResources(ctx context.Context, req *proto.L
 	if len(req.Kinds) == 0 {
 		requested = defaultUnifiedResourceKinds
 	}
+	if req.IncludeOfflineNodes && !slices.Contains(requested, types.KindNode) {
+		return nil, trace.BadParameter("include_offline_nodes requires node resources")
+	}
+	cacheReq := req
+	if req.IncludeOfflineNodes && len(req.Kinds) == 0 {
+		copy := *req
+		copy.Kinds = requested
+		cacheReq = &copy
+	}
 
 	kindAccessErrMap := make(map[string]error)
 	for _, kind := range requested {
@@ -1647,25 +1679,54 @@ func (a *ServerWithRoles) ListUnifiedResources(ctx context.Context, req *proto.L
 		if len(prefs.ClusterPreferences.PinnedResources.ResourceIds) == 0 {
 			return &proto.ListUnifiedResourcesResponse{}, nil
 		}
-		unifiedResources, err = a.authServer.UnifiedResourceCache.GetUnifiedResourcesByIDs(ctx, prefs.ClusterPreferences.PinnedResources.GetResourceIds(), func(resource types.ResourceWithLabels) (bool, error) {
-			match, err := resourceLister.canList(resource, userFilter)
-			return match, trace.Wrap(err)
-		})
+		if req.IncludeOfflineNodes {
+			unifiedResources, err = a.authServer.UnifiedResourceCache.GetUnifiedResourcesWithNodeInventoryByIDs(ctx, prefs.ClusterPreferences.PinnedResources.GetResourceIds(), func(resource types.ResourceWithLabels) (bool, error) {
+				if enriched, ok := resource.(*types.EnrichedResource); ok {
+					resource = enriched.ResourceWithLabels
+				}
+				match, err := resourceLister.canList(resource, userFilter)
+				return match, trace.Wrap(err)
+			})
+			if err != nil {
+				return nil, trace.Wrap(err)
+			}
+		} else {
+			unifiedResources, err = a.authServer.UnifiedResourceCache.GetUnifiedResourcesByIDs(ctx, prefs.ClusterPreferences.PinnedResources.GetResourceIds(), func(resource types.ResourceWithLabels) (bool, error) {
+				match, err := resourceLister.canList(resource, userFilter)
+				return match, trace.Wrap(err)
+			})
+		}
 		if err != nil {
 			return nil, trace.Wrap(err)
 		}
 
 		// we need to sort pinned resources manually because they are fetched in the order they were pinned
 		if req.SortBy.Field != "" {
-			if err := unifiedResources.SortByCustom(req.SortBy); err != nil {
+			var err error
+			if req.IncludeOfflineNodes {
+				err = sortPinnedResourcesWithNodeInventory(unifiedResources, req.SortBy)
+			} else {
+				err = unifiedResources.SortByCustom(req.SortBy)
+			}
+			if err != nil {
 				return nil, trace.Wrap(err, "sorting unified resources")
 			}
 		}
 	} else {
-		unifiedResources, nextKey, err = a.authServer.UnifiedResourceCache.IterateUnifiedResources(ctx, func(resource types.ResourceWithLabels) (bool, error) {
-			match, err := resourceLister.canList(resource, userFilter)
-			return match, trace.Wrap(err)
-		}, req)
+		if req.IncludeOfflineNodes {
+			unifiedResources, nextKey, err = a.authServer.UnifiedResourceCache.IterateUnifiedResourcesWithNodeInventory(ctx, func(resource types.ResourceWithLabels) (bool, error) {
+				if enriched, ok := resource.(*types.EnrichedResource); ok {
+					resource = enriched.ResourceWithLabels
+				}
+				match, err := resourceLister.canList(resource, userFilter)
+				return match, trace.Wrap(err)
+			}, cacheReq)
+		} else {
+			unifiedResources, nextKey, err = a.authServer.UnifiedResourceCache.IterateUnifiedResources(ctx, func(resource types.ResourceWithLabels) (bool, error) {
+				match, err := resourceLister.canList(resource, userFilter)
+				return match, trace.Wrap(err)
+			}, req)
+		}
 		if err != nil {
 			return nil, trace.Wrap(err)
 		}
@@ -1737,6 +1798,9 @@ func (a *ServerWithRoles) ListUnifiedResources(ctx context.Context, req *proto.L
 func (a *ScopedServerWithRoles) ListUnifiedResources(ctx context.Context, req *proto.ListUnifiedResourcesRequest) (*proto.ListUnifiedResourcesResponse, error) {
 	if unscoped, ok := a.UnscopedServerWithRoles(); ok {
 		return unscoped.ListUnifiedResources(ctx, req)
+	}
+	if req.IncludeOfflineNodes {
+		return nil, trace.AccessDenied("include_offline_nodes is not supported for scoped identities")
 	}
 	// most advanced features don't work for scoped identities yet
 	switch {

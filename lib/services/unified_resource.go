@@ -53,6 +53,7 @@ type UnifiedResourceCacheConfig struct {
 	Component string
 	ResourceWatcherConfig
 	ResourceGetter
+	NodeInventoryGetter
 }
 
 // UnifiedResourceCache contains a representation of all resources that are displayable in the UI
@@ -72,6 +73,7 @@ type UnifiedResourceCache struct {
 	once            sync.Once
 	cache           *utils.FnCache
 	ResourceGetter
+	NodeInventoryGetter
 }
 
 // NewUnifiedResourceCache creates a new memory cache that holds the unified resources
@@ -98,11 +100,12 @@ func NewUnifiedResourceCache(ctx context.Context, cfg UnifiedResourceCacheConfig
 		typeTree: btree.NewG(cfg.BTreeDegree, func(a, b *item) bool {
 			return a.Less(b)
 		}),
-		resources:       make(map[string]resourceCollection),
-		initializationC: make(chan struct{}),
-		ResourceGetter:  cfg.ResourceGetter,
-		cache:           lazyCache,
-		stale:           true,
+		resources:           make(map[string]resourceCollection),
+		initializationC:     make(chan struct{}),
+		ResourceGetter:      cfg.ResourceGetter,
+		NodeInventoryGetter: cfg.NodeInventoryGetter,
+		cache:               lazyCache,
+		stale:               true,
 	}
 
 	if err := newWatcher(ctx, m, cfg.ResourceWatcherConfig); err != nil {
@@ -121,6 +124,9 @@ func (cfg *UnifiedResourceCacheConfig) CheckAndSetDefaults() error {
 	}
 	if cfg.Component == "" {
 		cfg.Component = teleport.ComponentUnifiedResource
+	}
+	if cfg.NodeInventoryGetter == nil {
+		cfg.NodeInventoryGetter, _ = cfg.ResourceGetter.(NodeInventoryGetter)
 	}
 	return nil
 }
@@ -246,9 +252,16 @@ func (c *UnifiedResourceCache) iterateItems(ctx context.Context, start string, s
 						return true
 					}
 
-					if len(kinds) == 0 || c.itemKindMatches(collection.get(), kindsMap) {
-						items = append(items, iteratedItem{key: item.Key, resource: collection.get()})
+					resource := collection.get()
+					if resource.GetKind() == KindNodeInventory {
+						if _, ok := kindsMap[KindNodeInventory]; !ok {
+							return true
+						}
+					} else if len(kinds) != 0 && !c.itemKindMatches(resource, kindsMap) {
+						return true
 					}
+
+					items = append(items, iteratedItem{key: item.Key, resource: resource})
 
 					if len(items) >= defaultPageSize {
 						startKey = item.Key
@@ -308,6 +321,170 @@ type UnifiedResourcesIterateParams struct {
 // Nodes iterates over all cached nodes starting from the provided key.
 func (c *UnifiedResourceCache) Nodes(ctx context.Context, params UnifiedResourcesIterateParams) iter.Seq2[types.Server, error] {
 	return iterateUnifiedResourceCache(ctx, c, params, types.KindNode, types.Server.DeepCopy)
+}
+
+// NodesWithInventory iterates live nodes and inventory-only nodes together.
+// Live presence wins when both records use the same node name. Inventory is
+// never included by the ordinary unified-resource iterators.
+func (c *UnifiedResourceCache) NodesWithInventory(ctx context.Context, params UnifiedResourcesIterateParams) iter.Seq2[*types.EnrichedResource, error] {
+	return func(yield func(*types.EnrichedResource, error) bool) {
+		sortBy := types.SortBy{IsDesc: params.Descending, Field: SortByName}
+		for item, err := range c.iterateItems(ctx, params.Start, sortBy, types.KindNode, KindNodeInventory) {
+			if err != nil {
+				yield(nil, err)
+				return
+			}
+
+			resource, err := c.enrichedNode(ctx, item.resource)
+			if err != nil {
+				yield(nil, err)
+				return
+			}
+			if resource == nil {
+				continue
+			}
+			if !yield(resource, nil) {
+				return
+			}
+		}
+	}
+}
+
+// IterateNodesWithInventory builds a page from [NodesWithInventory] while
+// preserving the unified resource cache's cursor behavior.
+func (c *UnifiedResourceCache) IterateNodesWithInventory(ctx context.Context, matchFn func(*types.EnrichedResource) (bool, error), req *proto.ListUnifiedResourcesRequest) ([]*types.EnrichedResource, string, error) {
+	var resources []*types.EnrichedResource
+	sortBy := req.SortBy
+	// Both live and inventory-only entries are nodes to callers, so kind sort
+	// falls back to the node name tie-breaker instead of the internal tag.
+	if sortBy.Field == SortByKind {
+		sortBy.Field = SortByName
+	}
+	for item, err := range c.iterateItems(ctx, req.StartKey, sortBy, types.KindNode, KindNodeInventory) {
+		if err != nil {
+			return nil, "", trace.Wrap(err)
+		}
+
+		resource, err := c.enrichedNode(ctx, item.resource)
+		if err != nil {
+			return nil, "", trace.Wrap(err)
+		}
+		if resource == nil {
+			continue
+		}
+
+		match, err := matchFn(resource)
+		if err != nil {
+			return nil, "", trace.Wrap(err)
+		}
+		if !match {
+			continue
+		}
+		if req.Limit != backend.NoLimit && len(resources) == int(req.Limit) {
+			return resources, item.key.String(), nil
+		}
+		resources = append(resources, resource)
+	}
+	return resources, "", nil
+}
+
+// GetNodesWithInventoryByIDs returns pinned nodes from the merged live and
+// inventory view. Live presence wins when both records use the same node name.
+func (c *UnifiedResourceCache) GetNodesWithInventoryByIDs(ctx context.Context, ids []string, matchFn func(*types.EnrichedResource) (bool, error)) ([]*types.EnrichedResource, error) {
+	resources := make([]*types.EnrichedResource, 0, len(ids))
+	seen := make(map[string]struct{}, len(ids))
+	err := c.read(ctx, func(cache *UnifiedResourceCache) error {
+		for _, id := range ids {
+			treeItem, found := cache.nameTree.Get(&item{Key: backend.NewKey(prefix, id)})
+			if !found {
+				inventoryID := strings.TrimSuffix(id, "/"+types.KindNode) + "/" + KindNodeInventory
+				treeItem, found = cache.nameTree.Get(&item{Key: backend.NewKey(prefix, inventoryID)})
+			}
+			if !found {
+				continue
+			}
+			collection, found := cache.resources[treeItem.Value]
+			if !found {
+				continue
+			}
+			resource := collection.get()
+			if resource.GetKind() != types.KindNode && resource.GetKind() != KindNodeInventory {
+				continue
+			}
+			if resource.GetKind() == KindNodeInventory {
+				if live, found := cache.resources[resource.GetName()+"/"+types.KindNode]; found {
+					resource = live.get()
+				}
+			}
+			node, err := makeEnrichedNode(resource)
+			if err != nil {
+				return trace.Wrap(err)
+			}
+			if node == nil {
+				continue
+			}
+			if _, found := seen[node.GetName()]; found {
+				continue
+			}
+			match, err := matchFn(node)
+			if err != nil {
+				return trace.Wrap(err)
+			}
+			if !match {
+				continue
+			}
+			seen[node.GetName()] = struct{}{}
+			resources = append(resources, node)
+		}
+		return nil
+	})
+	return resources, trace.Wrap(err)
+}
+
+func (c *UnifiedResourceCache) enrichedNode(ctx context.Context, resource resource) (*types.EnrichedResource, error) {
+	server, ok := resource.(types.Server)
+	if !ok {
+		return nil, trace.BadParameter("expected node server, got %T", resource)
+	}
+
+	offline := server.GetKind() == KindNodeInventory
+	if offline {
+		live, err := c.hasLiveNode(ctx, server.GetName())
+		if err != nil {
+			return nil, trace.Wrap(err)
+		}
+		if live {
+			return nil, nil
+		}
+	}
+	return makeEnrichedNode(resource)
+}
+
+func makeEnrichedNode(resource resource) (*types.EnrichedResource, error) {
+	server, ok := resource.(types.Server)
+	if !ok {
+		return nil, trace.BadParameter("expected node server, got %T", resource)
+	}
+	offline := server.GetKind() == KindNodeInventory
+	copy, ok := server.DeepCopy().(*types.ServerV2)
+	if !ok {
+		return nil, trace.BadParameter("expected *types.ServerV2, got %T", server)
+	}
+	if offline {
+		copy.Kind = types.KindNode
+		copy.SetExpiry(time.Time{})
+		copy.SetRevision("")
+	}
+	return &types.EnrichedResource{ResourceWithLabels: copy, Offline: offline}, nil
+}
+
+func (c *UnifiedResourceCache) hasLiveNode(ctx context.Context, name string) (bool, error) {
+	var found bool
+	err := c.read(ctx, func(cache *UnifiedResourceCache) error {
+		_, found = cache.resources[name+"/"+types.KindNode]
+		return nil
+	})
+	return found, trace.Wrap(err)
 }
 
 // AppServers iterates over all cached app servers starting from the provided key.
@@ -389,6 +566,49 @@ func (c *UnifiedResourceCache) IterateUnifiedResources(ctx context.Context, matc
 		}
 	}
 
+	return resources, "", nil
+}
+
+// IterateUnifiedResourcesWithNodeInventory returns ordinary unified resources
+// plus inventory-only nodes. Live node presence wins over its inventory record.
+func (c *UnifiedResourceCache) IterateUnifiedResourcesWithNodeInventory(ctx context.Context, matchFn func(types.ResourceWithLabels) (bool, error), req *proto.ListUnifiedResourcesRequest) ([]types.ResourceWithLabels, string, error) {
+	var resources []types.ResourceWithLabels
+	kinds := append(append([]string(nil), req.Kinds...), KindNodeInventory)
+	for item, err := range c.iterateItems(ctx, req.StartKey, req.SortBy, kinds...) {
+		if err != nil {
+			return nil, "", trace.Wrap(err)
+		}
+
+		var resource types.ResourceWithLabels
+		if item.resource.GetKind() == KindNodeInventory {
+			node, err := c.enrichedNode(ctx, item.resource)
+			if err != nil {
+				return nil, "", trace.Wrap(err)
+			}
+			if node == nil {
+				continue
+			}
+			resource = node
+		} else {
+			resource = item.resource
+		}
+
+		match, err := matchFn(resource)
+		if err != nil {
+			return nil, "", trace.Wrap(err)
+		}
+		if !match {
+			continue
+		}
+		if req.Limit != backend.NoLimit && len(resources) == int(req.Limit) {
+			return resources, item.key.String(), nil
+		}
+		if _, offline := resource.(*types.EnrichedResource); offline {
+			resources = append(resources, resource)
+		} else {
+			resources = append(resources, item.resource.CloneResource())
+		}
+	}
 	return resources, "", nil
 }
 
@@ -520,6 +740,53 @@ func (c *UnifiedResourceCache) GetUnifiedResourcesByIDs(ctx context.Context, ids
 	return resources, nil
 }
 
+// GetUnifiedResourcesWithNodeInventoryByIDs returns pinned unified resources,
+// falling back to node inventory when a pinned node is no longer live.
+func (c *UnifiedResourceCache) GetUnifiedResourcesWithNodeInventoryByIDs(ctx context.Context, ids []string, matchFn func(types.ResourceWithLabels) (bool, error)) ([]types.ResourceWithLabels, error) {
+	resources := make([]types.ResourceWithLabels, 0, len(ids))
+	err := c.read(ctx, func(cache *UnifiedResourceCache) error {
+		for _, id := range ids {
+			treeItem, found := cache.nameTree.Get(&item{Key: backend.NewKey(prefix, id)})
+			if !found && strings.HasSuffix(id, "/"+types.KindNode) {
+				inventoryID := strings.TrimSuffix(id, "/"+types.KindNode) + "/" + KindNodeInventory
+				treeItem, found = cache.nameTree.Get(&item{Key: backend.NewKey(prefix, inventoryID)})
+			}
+			if !found {
+				continue
+			}
+			collection, found := cache.resources[treeItem.Value]
+			if !found {
+				continue
+			}
+
+			resource := collection.get()
+			var candidate types.ResourceWithLabels
+			if resource.GetKind() == KindNodeInventory {
+				if live, found := cache.resources[resource.GetName()+"/"+types.KindNode]; found {
+					resource = live.get()
+				}
+				node, err := makeEnrichedNode(resource)
+				if err != nil {
+					return trace.Wrap(err)
+				}
+				candidate = node
+			} else {
+				candidate = resource.CloneResource()
+			}
+
+			match, err := matchFn(candidate)
+			if err != nil {
+				return trace.Wrap(err)
+			}
+			if match {
+				resources = append(resources, candidate)
+			}
+		}
+		return nil
+	})
+	return resources, trace.Wrap(err)
+}
+
 // ResourceGetter is an interface that provides a way to fetch all the resources
 // that can be stored in the UnifiedResourceCache
 type ResourceGetter interface {
@@ -558,6 +825,7 @@ type resourceSortKey struct {
 // resourceSortKey will generate a key to be used in the sort trees
 func makeResourceSortKey(resource types.Resource) resourceSortKey {
 	var name, kind string
+	var typeSuffix string
 	// set the kind to the appropriate "contained" type, rather than
 	// the container type.
 	switch r := resource.(type) {
@@ -566,6 +834,10 @@ func makeResourceSortKey(resource types.Resource) resourceSortKey {
 		case types.KindNode, types.KindGitServer:
 			name = r.GetHostname() + "/" + r.GetName()
 			kind = r.GetKind()
+		case KindNodeInventory:
+			name = r.GetHostname() + "/" + r.GetName()
+			kind = types.KindNode
+			typeSuffix = KindNodeInventory
 		}
 	case types.AppServer:
 		app := r.GetApp()
@@ -602,16 +874,26 @@ func makeResourceSortKey(resource types.Resource) resourceSortKey {
 		kind = resource.GetKind()
 	}
 
+	nameKind := kind
+	typeKey := backend.NewKey(prefix, kind, strings.ToLower(name))
+	if typeSuffix != "" {
+		nameKind = typeSuffix
+		typeKey = backend.NewKey(prefix, kind, strings.ToLower(name), typeSuffix)
+	}
 	return resourceSortKey{
 		// names should be stored as lowercase to keep items sorted as
 		// expected, regardless of case
-		byName: backend.NewKey(prefix, strings.ToLower(name), kind),
-		byType: backend.NewKey(prefix, kind, strings.ToLower(name)),
+		byName: backend.NewKey(prefix, strings.ToLower(name), nameKind),
+		byType: typeKey,
 	}
 }
 
 func (c *UnifiedResourceCache) getResourcesAndUpdateCurrent(ctx context.Context) error {
 	newNodes, err := c.getNodes(ctx)
+	if err != nil {
+		return trace.Wrap(err)
+	}
+	newNodeInventory, err := c.getNodeInventory(ctx)
 	if err != nil {
 		return trace.Wrap(err)
 	}
@@ -661,6 +943,7 @@ func (c *UnifiedResourceCache) getResourcesAndUpdateCurrent(ctx context.Context)
 	clear(c.resources)
 
 	putResources(c, newNodes)
+	putResources(c, newNodeInventory)
 	putResources(c, newDbs)
 	putResources(c, newApps)
 	putResources(c, newKubes)
@@ -681,6 +964,26 @@ func (c *UnifiedResourceCache) getNodes(ctx context.Context) ([]types.Server, er
 	}
 
 	return newNodes, err
+}
+
+func (c *UnifiedResourceCache) getNodeInventory(ctx context.Context) ([]types.Server, error) {
+	if c.NodeInventoryGetter == nil {
+		return nil, nil
+	}
+
+	servers, err := c.NodeInventoryGetter.GetNodeInventory(ctx, apidefaults.Namespace)
+	if err != nil {
+		return nil, trace.Wrap(err, "getting node inventory for unified resource watcher")
+	}
+	for i, server := range servers {
+		inventory, ok := server.DeepCopy().(*types.ServerV2)
+		if !ok {
+			return nil, trace.BadParameter("expected node inventory to be *types.ServerV2, got %T", server)
+		}
+		inventory.Kind = KindNodeInventory
+		servers[i] = inventory
+	}
+	return servers, nil
 }
 
 // getDatabaseServers will get all database servers
@@ -801,9 +1104,10 @@ func (c *UnifiedResourceCache) read(ctx context.Context, fn func(cache *UnifiedR
 			typeTree: btree.NewG(c.cfg.BTreeDegree, func(a, b *item) bool {
 				return a.Less(b)
 			}),
-			resources:       make(map[string]resourceCollection),
-			ResourceGetter:  c.ResourceGetter,
-			initializationC: make(chan struct{}),
+			resources:           make(map[string]resourceCollection),
+			ResourceGetter:      c.ResourceGetter,
+			NodeInventoryGetter: c.NodeInventoryGetter,
+			initializationC:     make(chan struct{}),
 		}
 		if err := fallbackCache.getResourcesAndUpdateCurrent(ctx); err != nil {
 			return nil, trace.Wrap(err)
@@ -901,6 +1205,7 @@ func (c *UnifiedResourceCache) processEventsAndUpdateCurrent(ctx context.Context
 func (c *UnifiedResourceCache) resourceKinds() []types.WatchKind {
 	return []types.WatchKind{
 		{Kind: types.KindNode},
+		{Kind: KindNodeInventory},
 		{Kind: types.KindKubeServer},
 		{Kind: types.KindDatabaseServer},
 		{Kind: types.KindAppServer},
@@ -1192,10 +1497,12 @@ func MakePaginatedResource(requestType string, r types.ResourceWithLabels, requi
 	}
 
 	var logins []string
+	var offline bool
 	resource := r
 	if enriched, ok := r.(*types.EnrichedResource); ok {
 		resource = enriched.ResourceWithLabels
 		logins = enriched.Logins
+		offline = enriched.Offline
 	}
 
 	switch resourceKind {
@@ -1311,6 +1618,7 @@ func MakePaginatedResource(requestType string, r types.ResourceWithLabels, requi
 		return nil, trace.NotImplemented("resource type %s doesn't support pagination", resource.GetKind())
 	}
 
+	protoResource.Offline = offline
 	return protoResource, nil
 }
 

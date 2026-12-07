@@ -81,6 +81,309 @@ test('fetches multiple data batches', async () => {
   expect(result.current.finished).toBe(true);
 });
 
+test('refreshLoaded replaces the loaded window and retains the next page', async () => {
+  let nodeIsOffline = true;
+  let resolveRefresh: () => void;
+  const fetchFunc = jest.fn<
+    ReturnType<KeyBasedPaginationOptions<Node>['fetchFunc']>,
+    Parameters<KeyBasedPaginationOptions<Node>['fetchFunc']>
+  >(({ limit, startKey }) => {
+    const start = Number(startKey || 0);
+    const nodes = Array.from({ length: 8 }, (_, i) => ({
+      kind: 'node' as const,
+      subKind: 'teleport' as const,
+      id: i.toString(),
+      clusterId: 'test-cluster',
+      hostname: `node-${i}`,
+      labels: [],
+      addr: '',
+      tunnel: false,
+      sshLogins: [],
+      offline: i === 0 ? nodeIsOffline : false,
+    }));
+    const end = Math.min(start + limit, nodes.length);
+    const response: Awaited<
+      ReturnType<KeyBasedPaginationOptions<Node>['fetchFunc']>
+    > = {
+      agents: nodes.slice(start, end),
+      startKey: end < nodes.length ? end.toString() : undefined,
+    };
+
+    if (!nodeIsOffline && start === 0 && limit === 5) {
+      return new Promise(resolve => {
+        resolveRefresh = () => resolve(response);
+      });
+    }
+
+    return Promise.resolve(response);
+  });
+  const { result } = renderHook(() =>
+    useKeyBasedPagination<Node>({
+      fetchFunc,
+      initialFetchSize: 2,
+      fetchMoreSize: 3,
+    })
+  );
+
+  await act(result.current.fetch);
+  await act(result.current.fetch);
+  expect(resourceNames(result.current)).toEqual([
+    'node-0',
+    'node-1',
+    'node-2',
+    'node-3',
+    'node-4',
+  ]);
+  expect(result.current.resources[0].offline).toBe(true);
+
+  nodeIsOffline = false;
+  let refreshPromise: Promise<void>;
+  await act(async () => {
+    refreshPromise = result.current.refreshLoaded();
+    await Promise.resolve();
+  });
+  expect(resourceNames(result.current)).toHaveLength(5);
+  expect(result.current.resources[0].offline).toBe(true);
+  expect(fetchFunc).toHaveBeenLastCalledWith(
+    { limit: 5, startKey: '' },
+    expect.any(AbortSignal)
+  );
+
+  await act(async () => resolveRefresh());
+  await act(() => refreshPromise);
+  expect(resourceNames(result.current)).toEqual([
+    'node-0',
+    'node-1',
+    'node-2',
+    'node-3',
+    'node-4',
+  ]);
+  expect(result.current.resources[0].offline).toBe(false);
+  expect(result.current.finished).toBe(false);
+
+  await act(result.current.fetch);
+  expect(resourceNames(result.current)).toEqual([
+    'node-0',
+    'node-1',
+    'node-2',
+    'node-3',
+    'node-4',
+    'node-5',
+    'node-6',
+    'node-7',
+  ]);
+  expect(result.current.finished).toBe(true);
+});
+
+test('refreshLoaded pages a window larger than 1000 and retains its continuation', async () => {
+  const nodes = Array.from({ length: 1002 }, (_, i) => ({
+    kind: 'node' as const,
+    subKind: 'teleport' as const,
+    id: i.toString(),
+    clusterId: 'test-cluster',
+    hostname: `node-${i}`,
+    labels: [],
+    addr: '',
+    tunnel: false,
+    sshLogins: [],
+  }));
+  const fetchFunc = jest.fn<
+    ReturnType<KeyBasedPaginationOptions<Node>['fetchFunc']>,
+    Parameters<KeyBasedPaginationOptions<Node>['fetchFunc']>
+  >(async ({ limit, startKey }) => {
+    const start = Number(startKey || 0);
+    const end = Math.min(start + limit, nodes.length);
+    return {
+      agents: nodes.slice(start, end),
+      startKey: end < nodes.length ? end.toString() : undefined,
+    };
+  });
+  const { result } = renderHook(() =>
+    useKeyBasedPagination<Node>({
+      fetchFunc,
+      initialFetchSize: 1000,
+      fetchMoreSize: 1,
+    })
+  );
+
+  await act(result.current.fetch);
+  await act(result.current.fetch);
+  expect(result.current.resources).toHaveLength(1001);
+
+  const refreshStart = fetchFunc.mock.calls.length;
+  await act(result.current.refreshLoaded);
+  expect(
+    fetchFunc.mock.calls.slice(refreshStart).map(([params]) => params)
+  ).toEqual([
+    { limit: 1000, startKey: '' },
+    { limit: 1, startKey: '1000' },
+  ]);
+  expect(result.current.resources).toHaveLength(1001);
+  expect(result.current.resources[0].hostname).toBe('node-0');
+  expect(result.current.resources[1000].hostname).toBe('node-1000');
+  expect(result.current.finished).toBe(false);
+
+  await act(result.current.fetch);
+  expect(result.current.resources).toHaveLength(1002);
+  expect(result.current.resources[1001].hostname).toBe('node-1001');
+  expect(result.current.finished).toBe(true);
+});
+
+test('refreshLoaded failure leaves foreground pagination usable', async () => {
+  const props = hookProps({
+    initialFetchSize: 2,
+    fetchMoreSize: 2,
+  });
+  const fetchSpy = jest.spyOn(props, 'fetchFunc');
+  const { result } = renderHook(useKeyBasedPagination, {
+    initialProps: props,
+  });
+
+  await act(result.current.fetch);
+  fetchSpy.mockImplementationOnce(async () => {
+    throw new Error('temporary refresh failure');
+  });
+  await act(result.current.refreshLoaded);
+
+  expect(result.current.attempt.status).toBe('success');
+  expect(resourceNames(result.current)).toEqual(['r0', 'r1']);
+
+  await act(result.current.fetch);
+  expect(resourceNames(result.current)).toEqual(['r0', 'r1', 'r2', 'r3']);
+});
+
+test('foreground pagination wins over a deferred refresh', async () => {
+  let refreshStarted = false;
+  let resolveRefresh: () => void;
+  const baseFetchFunc = newFetchFunc({ numResources: 4 });
+  const fetchFunc = jest.fn<
+    ReturnType<KeyBasedPaginationOptions<Node>['fetchFunc']>,
+    Parameters<KeyBasedPaginationOptions<Node>['fetchFunc']>
+  >((params, signal) => {
+    if (refreshStarted && params.startKey === '') {
+      return new Promise(resolve => {
+        resolveRefresh = () => {
+          void baseFetchFunc(params, signal).then(resolve);
+        };
+      });
+    }
+    return baseFetchFunc(params, signal);
+  });
+  const { result } = renderHook(() =>
+    useKeyBasedPagination<Node>({
+      fetchFunc,
+      initialFetchSize: 2,
+      fetchMoreSize: 2,
+    })
+  );
+
+  await act(result.current.fetch);
+  refreshStarted = true;
+  let refreshPromise: Promise<void>;
+  await act(async () => {
+    refreshPromise = result.current.refreshLoaded();
+    await Promise.resolve();
+  });
+
+  await act(result.current.fetch);
+  expect(resourceNames(result.current)).toEqual(['r0', 'r1', 'r2', 'r3']);
+  expect(result.current.attempt.status).toBe('success');
+
+  await act(async () => {
+    resolveRefresh();
+    await refreshPromise;
+  });
+  expect(resourceNames(result.current)).toEqual(['r0', 'r1', 'r2', 'r3']);
+  expect(result.current.attempt.status).toBe('success');
+});
+
+test('a deferred refresh failure does not block foreground pagination', async () => {
+  let refreshStarted = false;
+  let rejectRefresh: (reason?: unknown) => void;
+  const baseFetchFunc = newFetchFunc({ numResources: 4 });
+  const fetchFunc = jest.fn<
+    ReturnType<KeyBasedPaginationOptions<Node>['fetchFunc']>,
+    Parameters<KeyBasedPaginationOptions<Node>['fetchFunc']>
+  >((params, signal) => {
+    if (refreshStarted && params.startKey === '') {
+      return new Promise((_, reject) => {
+        rejectRefresh = reject;
+      });
+    }
+    return baseFetchFunc(params, signal);
+  });
+  const { result } = renderHook(() =>
+    useKeyBasedPagination<Node>({
+      fetchFunc,
+      initialFetchSize: 2,
+      fetchMoreSize: 2,
+    })
+  );
+
+  await act(result.current.fetch);
+  refreshStarted = true;
+  let refreshPromise: Promise<void>;
+  await act(async () => {
+    refreshPromise = result.current.refreshLoaded();
+    await Promise.resolve();
+  });
+
+  await act(result.current.fetch);
+  await act(async () => {
+    rejectRefresh(new Error('temporary refresh failure'));
+    await refreshPromise;
+  });
+
+  expect(resourceNames(result.current)).toEqual(['r0', 'r1', 'r2', 'r3']);
+  expect(result.current.attempt.status).toBe('success');
+});
+
+test('stale refresh rejection does not affect a cleared view', async () => {
+  let rejectRefresh: (reason?: unknown) => void;
+  let refreshSignal: AbortSignal;
+  let isRefreshing = false;
+  const oldFetchFunc = jest.fn<
+    ReturnType<KeyBasedPaginationOptions<Node>['fetchFunc']>,
+    Parameters<KeyBasedPaginationOptions<Node>['fetchFunc']>
+  >(({ limit, startKey }, signal) => {
+    if (isRefreshing) {
+      return new Promise((_, reject) => {
+        refreshSignal = signal;
+        rejectRefresh = reject;
+      });
+    }
+    return newFetchFunc({ numResources: 4 })({ limit, startKey });
+  });
+  let props = hookProps({ fetchFunc: oldFetchFunc });
+  const { result, rerender } = renderHook(useKeyBasedPagination, {
+    initialProps: props,
+  });
+
+  await act(result.current.fetch);
+  isRefreshing = true;
+  let refreshPromise: Promise<void>;
+  await act(async () => {
+    refreshPromise = result.current.refreshLoaded();
+    await Promise.resolve();
+  });
+  act(() => {
+    result.current.clear();
+  });
+  expect(refreshSignal.aborted).toBe(true);
+
+  props = {
+    ...props,
+    fetchFunc: newFetchFunc({ search: 'new', numResources: 4 }),
+  };
+  rerender(props);
+  await act(result.current.fetch);
+  rejectRefresh(new Error('stale refresh failed'));
+  await act(() => refreshPromise);
+
+  expect(resourceNames(result.current)).toEqual(['new0', 'new1']);
+  expect(result.current.attempt.status).toBe('success');
+});
+
 test('maintains attempt state', async () => {
   const { result } = renderHook(useKeyBasedPagination, {
     initialProps: hookProps(),

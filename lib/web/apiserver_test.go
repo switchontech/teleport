@@ -1213,6 +1213,103 @@ type clusterNodesGetResponse struct {
 	TotalCount int            `json:"totalCount"`
 }
 
+func TestMakeUnifiedResourceRequestOfflineNodes(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name                string
+		kinds               []string
+		includeOfflineNodes bool
+	}{
+		{name: "node only", kinds: []string{types.KindNode}, includeOfflineNodes: true},
+		{name: "duplicated node only", kinds: []string{types.KindNode, types.KindNode}, includeOfflineNodes: true},
+		{name: "mixed", kinds: []string{types.KindNode, types.KindDatabase}, includeOfflineNodes: true},
+		{name: "non-node", kinds: []string{types.KindDatabase}},
+		{name: "all", includeOfflineNodes: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			request := httptest.NewRequest(http.MethodGet, "/?"+url.Values{"kinds": tt.kinds}.Encode(), nil)
+			got, err := makeUnifiedResourceRequest(request)
+			require.NoError(t, err)
+			require.Equal(t, tt.includeOfflineNodes, got.IncludeOfflineNodes)
+		})
+	}
+}
+
+func TestUnifiedResourcesGetOfflineNodes(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	env := newWebPack(t, 1, withWebPackAuthCacheEnabled(true))
+	proxy := env.proxies[0]
+	pack := proxy.authPack(t, "test-user@example.com", nil /* roles */)
+
+	require.Eventually(t, env.server.Auth().UnifiedResourceCache.IsInitialized, 5*time.Second, 50*time.Millisecond)
+	offline, err := types.NewNode("offline-node", types.SubKindOpenSSHEICENode, types.ServerSpecV2{
+		Hostname: "offline-node",
+		Addr:     "10.0.0.1:22",
+		CloudMetadata: &types.CloudMetadata{AWS: &types.AWSInfo{
+			AccountID:   "123456789012",
+			InstanceID:  "i-offline",
+			Region:      "us-east-1",
+			VPCID:       "vpc-offline",
+			SubnetID:    "subnet-offline",
+			Integration: "integration",
+		}},
+	}, nil)
+	require.NoError(t, err)
+	require.NoError(t, env.server.Auth().Services.UpsertNodeInventory(ctx, offline))
+
+	endpoint := pack.clt.Endpoint("webapi", "sites", env.server.ClusterName(), "resources")
+	get := func(query url.Values) (clusterNodesGetResponse, []byte) {
+		response, err := pack.clt.Get(ctx, endpoint, query)
+		require.NoError(t, err)
+		var result clusterNodesGetResponse
+		require.NoError(t, json.Unmarshal(response.Bytes(), &result))
+		return result, response.Bytes()
+	}
+	hasNode := func(nodes []webui.Server, name string, isOffline bool) bool {
+		for _, node := range nodes {
+			if node.Name == name && node.Offline == isOffline {
+				return true
+			}
+		}
+		return false
+	}
+	hasNodeNamed := func(nodes []webui.Server, name string) bool {
+		return slices.ContainsFunc(nodes, func(node webui.Server) bool { return node.Name == name })
+	}
+
+	// Node-only unified resources opts in to inventory. Live nodes retain the
+	// zero-value flag while inventory-only nodes are marked offline.
+	require.Eventually(t, func() bool {
+		result, _ := get(url.Values{"kinds": []string{types.KindNode}})
+		return hasNode(result.Items, offline.GetName(), true) && slices.ContainsFunc(result.Items, func(node webui.Server) bool {
+			return !node.Offline
+		})
+	}, 5*time.Second, 50*time.Millisecond)
+	result, body := get(url.Values{"kinds": []string{types.KindNode}})
+	offlineIndex := slices.IndexFunc(result.Items, func(node webui.Server) bool { return node.Name == offline.GetName() })
+	require.GreaterOrEqual(t, offlineIndex, 0)
+	offlineNode := result.Items[offlineIndex]
+	require.True(t, offlineNode.Offline)
+	require.Empty(t, offlineNode.Addr)
+	require.Nil(t, offlineNode.AWS)
+	require.NotContains(t, string(body), `"aws"`)
+
+	// The default unified view includes offline nodes, while the legacy nodes
+	// endpoint remains live-only.
+	defaultResult, _ := get(nil)
+	require.True(t, hasNode(defaultResult.Items, offline.GetName(), true))
+	legacyEndpoint := pack.clt.Endpoint("webapi", "sites", env.server.ClusterName(), "nodes")
+	legacyResponse, err := pack.clt.Get(ctx, legacyEndpoint, nil)
+	require.NoError(t, err)
+	var legacy clusterNodesGetResponse
+	require.NoError(t, json.Unmarshal(legacyResponse.Bytes(), &legacy))
+	require.False(t, hasNodeNamed(legacy.Items, offline.GetName()))
+}
+
 func TestClusterNodesGet(t *testing.T) {
 	t.Parallel()
 	env := newWebPack(t, 1)

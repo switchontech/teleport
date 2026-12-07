@@ -48,7 +48,8 @@ export function makeUnifiedResourceViewItemNode(
   ui: UnifiedResourceUi
 ): UnifiedResourceViewItem {
   const nodeSubKind = formatNodeSubKind(resource.subKind);
-  const addressIfNotTunnel = resource.tunnel ? '' : resource.addr;
+  const addressIfNotTunnel =
+    resource.offline || resource.tunnel ? '' : resource.addr;
 
   return {
     name: resource.hostname,
@@ -65,6 +66,7 @@ export function makeUnifiedResourceViewItemNode(
       addr: addressIfNotTunnel,
     },
     requiresRequest: resource.requiresRequest,
+    offline: resource.offline,
   };
 }
 

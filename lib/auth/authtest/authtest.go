@@ -499,7 +499,7 @@ func NewAuthServer(cfg AuthServerConfig) (*AuthServer, error) {
 		ResourceWatcherConfig: services.ResourceWatcherConfig{
 			QueueSize:    defaults.UnifiedResourcesQueueSize,
 			Component:    teleport.ComponentUnifiedResource,
-			Client:       srv.AuthServer,
+			Client:       srv.AuthServer.Services,
 			MaxStaleness: time.Minute,
 		},
 		ResourceGetter: srv.AuthServer,

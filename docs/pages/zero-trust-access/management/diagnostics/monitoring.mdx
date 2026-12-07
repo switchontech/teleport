@@ -138,6 +138,34 @@ $ tctl inventory ls
 
 which returns the full heartbeat-based inventory the cluster shares across Auth instances.
 
+## Offline SSH node history in the Web UI
+
+The SSH Resources page can also show a sanitized record of a
+node that Auth has previously observed but cannot currently see sending a live
+heartbeat. This is a display-only history record: it has no route and cannot
+be used with **Connect**. "Offline" does not identify the cause; the node may
+be shut down, disconnected from the network, stopped, blocked by a firewall,
+or uninstalled.
+
+Only nodes successfully observed after this feature is rolled out are retained.
+There is no backfill, so a node already disconnected at rollout is not shown
+until it reconnects and sends a heartbeat. A record is retained for at least
+90 days after its last observation. Its backend expiry is set to 91 days and
+is refreshed no more than once daily when its sanitized data is unchanged, so
+physical removal can occur within the following daily refresh tolerance.
+
+When the node reconnects, the next periodic resource refresh replaces the
+offline row with the live node and restores normal connection behavior. This
+history is included in All Resources and any filtered view that includes
+nodes. It is not used by `tsh ls`, routing, or legacy node APIs.
+
+An authorized single-node delete removes both the live node and its history
+record. `DeleteAllNodes` removes every live node and history record in that
+namespace. These administrative deletes are distinct from automatic backend
+expiry. The history uses the existing Teleport backend (SQLite in this
+deployment), with no additional database or migration. The permanent node
+join token is unchanged.
+
 ### Ping a specific agent
 
 `tctl inventory ping <server-id>` sends a request through the agent's existing

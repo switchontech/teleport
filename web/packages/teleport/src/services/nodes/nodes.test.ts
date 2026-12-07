@@ -37,6 +37,7 @@ test('correct formatting of nodes fetch response', async () => {
         sshLogins: ['root'],
         subKind: 'teleport',
         requiresRequest: true,
+        offline: false,
       },
     ],
     startKey: mockResponse.startKey,
@@ -66,6 +67,7 @@ test('null fields in nodes fetch response', async () => {
 
   expect(response.agents[0].labels).toEqual([]);
   expect(response.agents[0].sshLogins).toEqual([]);
+  expect(response.agents[0].offline).toBe(false);
 });
 
 const mockResponse = {

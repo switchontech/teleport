@@ -61,7 +61,7 @@ type Props = {
 export const ResourceActionButton = ({ resource }: Props) => {
   switch (resource.kind) {
     case 'node':
-      return <NodeConnect node={resource} />;
+      return resource.offline ? null : <NodeConnect node={resource} />;
     case 'app':
       return <AppLaunch app={resource} />;
     case 'db':

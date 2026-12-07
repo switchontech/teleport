@@ -54,6 +54,8 @@ type Server struct {
 	AWS *AWSMetadata `json:"aws,omitempty"`
 	// RequireRequest indicates if a returned resource is only accessible after an access request
 	RequiresRequest bool `json:"requiresRequest,omitempty"`
+	// Offline indicates that this node is present in offline inventory only.
+	Offline bool `json:"offline,omitempty"`
 }
 
 // AWSMetadata describes the AWS metadata for instances hosted in AWS.
@@ -85,14 +87,15 @@ func MakeServer(clusterName string, server types.Server, logins []string, requir
 	}
 
 	if server.GetSubKind() == types.SubKindOpenSSHEICENode {
-		awsMetadata := server.GetAWSInfo()
-		uiServer.AWS = &AWSMetadata{
-			AccountID:   awsMetadata.AccountID,
-			InstanceID:  awsMetadata.InstanceID,
-			Region:      awsMetadata.Region,
-			Integration: awsMetadata.Integration,
-			SubnetID:    awsMetadata.SubnetID,
-			VPCID:       awsMetadata.VPCID,
+		if awsMetadata := server.GetAWSInfo(); awsMetadata != nil {
+			uiServer.AWS = &AWSMetadata{
+				AccountID:   awsMetadata.AccountID,
+				InstanceID:  awsMetadata.InstanceID,
+				Region:      awsMetadata.Region,
+				Integration: awsMetadata.Integration,
+				SubnetID:    awsMetadata.SubnetID,
+				VPCID:       awsMetadata.VPCID,
+			}
 		}
 	}
 

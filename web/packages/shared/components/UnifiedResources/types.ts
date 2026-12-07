@@ -113,6 +113,7 @@ export interface UnifiedResourceNode {
   tunnel: boolean;
   subKind: NodeSubKind;
   requiresRequest?: boolean;
+  offline?: boolean;
 }
 
 export interface UnifiedResourceKube {
@@ -198,6 +199,7 @@ export interface UnifiedResourceViewItem {
   listViewProps: ListViewSpecificProps;
   requiresRequest?: boolean;
   status?: ResourceHealthStatus;
+  offline?: boolean;
 }
 
 export type VisibleFilterPanelFields = {

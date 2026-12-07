@@ -16,7 +16,7 @@
  * along with this program.  If not, see <http://www.gnu.org/licenses/>.
  */
 
-import { useCallback, useMemo, useState, type JSX } from 'react';
+import { useCallback, useEffect, useMemo, useState, type JSX } from 'react';
 import styled from 'styled-components';
 
 import { Box, Flex } from 'design';
@@ -65,6 +65,38 @@ import { VaeDesktopAccess } from 'teleport/VaeAccess/ActivateVaeAccess';
 
 import { ResourceActionButton } from './ResourceActionButton';
 import { StatusInfo } from './StatusInfo';
+
+export const NODE_RESOURCES_REFRESH_INTERVAL = 60_000;
+
+export function useNodeResourcesRefresh(
+  kinds: string[] | null | undefined,
+  refreshLoaded: () => Promise<void>
+) {
+  const includesNodes = !kinds?.length || kinds.includes('node');
+
+  useEffect(() => {
+    if (!includesNodes) {
+      return;
+    }
+
+    let cancelled = false;
+    let timeout: number;
+    const scheduleRefresh = () => {
+      timeout = window.setTimeout(async () => {
+        await refreshLoaded();
+        if (!cancelled) {
+          scheduleRefresh();
+        }
+      }, NODE_RESOURCES_REFRESH_INTERVAL);
+    };
+    scheduleRefresh();
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timeout);
+    };
+  }, [refreshLoaded, includesNodes]);
+}
 
 export function UnifiedResources() {
   const { clusterId, isLeafCluster } = useStickyClusterId();
@@ -185,6 +217,7 @@ export function ClusterResources({
     fetch,
     resources: unfilteredResources,
     attempt,
+    refreshLoaded,
     clear,
   } = useUnifiedResourcesFetch({
     fetchFunc: useCallback(
@@ -259,6 +292,8 @@ export function ClusterResources({
     setPrevParams(params);
     clear();
   }
+
+  useNodeResourcesRefresh(params.kinds, refreshLoaded);
 
   const { setInfoGuideConfig } = useInfoGuide();
   function onShowStatusInfo(resource: UnifiedResourceDefinition) {

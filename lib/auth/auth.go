@@ -7300,6 +7300,9 @@ func (a *Server) UpsertNode(ctx context.Context, server types.Server) (*types.Ke
 	if err != nil {
 		return nil, trace.Wrap(err)
 	}
+	if err := a.Services.UpsertNodeInventory(ctx, server); err != nil {
+		a.logger.WarnContext(ctx, "Failed to upsert node inventory", "node", server.GetName(), "error", err)
+	}
 
 	kind := usagereporter.ResourceKindNode
 	switch server.GetSubKind() {
