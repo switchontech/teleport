@@ -19,10 +19,13 @@
 package teleport
 
 import (
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/gravitational/trace"
+
+	"github.com/gravitational/teleport/api/types"
 )
 
 const (
@@ -91,6 +94,93 @@ func IsRentARootAccessRequest(roles []string, systemAnnotations map[string][]str
 		len(systemAnnotations) == 1 &&
 		len(systemAnnotations[RentARootAccessWorkflowAnnotationKey]) == 1 &&
 		systemAnnotations[RentARootAccessWorkflowAnnotationKey][0] == RentARootAccessWorkflowAnnotationValue
+}
+
+const (
+	// VAEBaseRole is the permanent marker role for VAE users.
+	VAEBaseRole = "vae"
+	// VAEManagerRole is the permanent marker role for VAE access managers.
+	VAEManagerRole = "pm"
+	// VAEAppAccessRequestRole is the internal role used by the VAE app workflow.
+	VAEAppAccessRequestRole = "vae-app-access"
+	// VAEAccessWorkflowAnnotationKey identifies the VAE app workflow.
+	VAEAccessWorkflowAnnotationKey = "switchon.io/access-workflow"
+	// VAEAccessWorkflowAnnotationValue identifies the VAE app workflow.
+	VAEAccessWorkflowAnnotationValue = "vae-app-access"
+	// VAEAccessTTLAnnotationKey carries the server-derived requested TTL in
+	// minutes. Auth turns it into an absolute expiry using its own clock.
+	VAEAccessTTLAnnotationKey = "switchon.io/vae-access-ttl-minutes"
+	// VAEAccessMinDuration is the shortest permitted VAE app grant.
+	VAEAccessMinDuration = 5 * time.Minute
+	// VAEAccessMaxDuration is the longest permitted VAE app grant.
+	VAEAccessMaxDuration = 3 * time.Hour
+)
+
+// IsVAEAppAccessRequest reports whether a server-validated request has the exact VAE
+// application access workflow shape.
+func IsVAEAppAccessRequest(roles []string, systemAnnotations map[string][]string) bool {
+	if len(roles) != 1 || roles[0] != VAEAppAccessRequestRole ||
+		len(systemAnnotations) != 2 ||
+		len(systemAnnotations[VAEAccessWorkflowAnnotationKey]) != 1 ||
+		systemAnnotations[VAEAccessWorkflowAnnotationKey][0] != VAEAccessWorkflowAnnotationValue {
+		return false
+	}
+	_, ok := VAEAccessTTLMinutes(systemAnnotations)
+	return ok
+}
+
+// VAEAccessTTLMinutes returns the exact server-issued TTL annotation. The
+// canonical decimal form avoids accepting a malformed record as a VAE grant.
+func VAEAccessTTLMinutes(systemAnnotations map[string][]string) (int, bool) {
+	values := systemAnnotations[VAEAccessTTLAnnotationKey]
+	if len(values) != 1 {
+		return 0, false
+	}
+	minutes, err := strconv.Atoi(values[0])
+	if err != nil || strconv.Itoa(minutes) != values[0] ||
+		minutes < int(VAEAccessMinDuration.Minutes()) || minutes > int(VAEAccessMaxDuration.Minutes()) {
+		return 0, false
+	}
+	return minutes, true
+}
+
+// IsValidVAEAppAccessGrant verifies the persisted fields that Auth derives
+// when it creates an approved VAE application grant. Expiry is fixed at creation
+// from the selected TTL, independently of manager sessions, logout, or VS uptime.
+// Every authoritative expiry field must agree and stay within that TTL.
+func IsValidVAEAppAccessGrant(req types.AccessRequest) bool {
+	if req == nil || !req.GetState().IsApproved() ||
+		!IsVAEAppAccessRequest(req.GetRoles(), req.GetSystemAnnotations()) ||
+		strings.TrimSpace(req.GetRequestReason()) == "" {
+		return false
+	}
+
+	created := req.GetCreationTime().UTC()
+	assumeStart := req.GetAssumeStartTime()
+	expires := req.GetAccessExpiry().UTC()
+	if created.IsZero() || assumeStart == nil || !assumeStart.UTC().Equal(created) || expires.IsZero() ||
+		!req.Expiry().UTC().Equal(expires) || !req.GetMaxDuration().UTC().Equal(expires) || !req.GetSessionTLL().UTC().Equal(expires) {
+		return false
+	}
+
+	ttlMinutes, ok := VAEAccessTTLMinutes(req.GetSystemAnnotations())
+	if !ok {
+		return false
+	}
+	duration := expires.Sub(created)
+	return duration >= VAEAccessMinDuration &&
+		duration <= time.Duration(ttlMinutes)*time.Minute &&
+		duration <= VAEAccessMaxDuration
+}
+
+// IsActiveVAEAppAccessGrant reports whether a persisted VAE application grant
+// is structurally valid and can be assumed at now. Callers supply their
+// authoritative clock so tests and distributed trust boundaries cannot drift.
+func IsActiveVAEAppAccessGrant(req types.AccessRequest, now time.Time) bool {
+	if !IsValidVAEAppAccessGrant(req) {
+		return false
+	}
+	return !req.GetAssumeStartTime().After(now.UTC()) && req.GetAccessExpiry().After(now.UTC())
 }
 
 const (

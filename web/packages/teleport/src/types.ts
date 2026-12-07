@@ -53,6 +53,8 @@ export enum NavTitle {
   Desktops = 'Desktops',
   AccessRequests = 'Access Requests',
   RootAccessRequests = 'Requests',
+  VAEAccess = 'VAE Access',
+  ActivateRemoteDesktop = 'Activate Remote Desktop',
   ActiveSessions = 'Active Sessions',
   Resources = 'Resources',
 
@@ -201,6 +203,8 @@ export interface FeatureFlags {
   activeSessions: boolean;
   accessRequests: boolean;
   rootAccessRequests: boolean;
+  vaeAccessManager: boolean;
+  vaeAccessActivation: boolean;
   newAccessRequest: boolean;
   downloadCenter: boolean;
   supportLink: boolean;

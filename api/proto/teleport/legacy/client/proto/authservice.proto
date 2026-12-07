@@ -2981,6 +2981,43 @@ message ListAccessRequestsResponse {
   string NextKey = 2;
 }
 
+// ListVAEAccessHistoryRequest selects one page of completed VAE access grants.
+message ListVAEAccessHistoryRequest {
+  string ClusterName = 1;
+  int32 PageSize = 2;
+  string PageToken = 3;
+}
+
+// VAEAccessHistoryRecord is the read-only snapshot of a completed VAE access grant.
+message VAEAccessHistoryRecord {
+  string RequestID = 1;
+  string ClusterName = 2;
+  string Username = 3;
+  string ApplicationName = 4;
+  string ApplicationDisplayName = 5;
+  string GrantedBy = 6;
+  string Reason = 7;
+  google.protobuf.Timestamp GrantedAt = 8 [
+    (gogoproto.stdtime) = true,
+    (gogoproto.nullable) = false
+  ];
+  google.protobuf.Timestamp ExpiresAt = 9 [
+    (gogoproto.stdtime) = true,
+    (gogoproto.nullable) = false
+  ];
+  google.protobuf.Timestamp RevokedAt = 10 [
+    (gogoproto.stdtime) = true,
+    (gogoproto.nullable) = false
+  ];
+  string RevokedBy = 11;
+}
+
+// ListVAEAccessHistoryResponse is one page of completed VAE access grants.
+message ListVAEAccessHistoryResponse {
+  repeated VAEAccessHistoryRecord Items = 1;
+  string NextPageToken = 2;
+}
+
 // AccessRequestAllowedPromotionRequest is the request to AccessRequestAllowedPromotion RPC call.
 message AccessRequestAllowedPromotionRequest {
   // AccessRequest is the access request to get promotions for.
@@ -3146,6 +3183,9 @@ service AuthService {
 
   // ListAccessRequests gets access requests with pagination and sorting.
   rpc ListAccessRequests(ListAccessRequestsRequest) returns (ListAccessRequestsResponse);
+
+  // ListVAEAccessHistory gets completed VAE access grants.
+  rpc ListVAEAccessHistory(ListVAEAccessHistoryRequest) returns (ListVAEAccessHistoryResponse);
 
   // CreateAccessRequestV2 creates a new access request.
   rpc CreateAccessRequestV2(types.AccessRequestV3) returns (types.AccessRequestV3);

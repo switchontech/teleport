@@ -381,6 +381,14 @@ func (m *RequestValidator) applicableSearchAsRoles(ctx context.Context, resource
 // used to implement some auth server internals.
 type DynamicAccessExt interface {
 	DynamicAccessCore
+	// ListVAEAccessHistory gets completed VAE grant snapshots.
+	ListVAEAccessHistory(ctx context.Context, query types.VAEAccessHistoryQuery) (*types.VAEAccessHistoryPage, error)
+	// CreateVAEAccessGrantWithHistory atomically creates a VAE grant and its
+	// private audit snapshot.
+	CreateVAEAccessGrantWithHistory(ctx context.Context, req types.AccessRequest, record types.VAEAccessHistoryRecord) (types.AccessRequest, error)
+	// RevokeVAEAccessGrantWithHistory records the first VAE revocation and its
+	// request lock atomically before the request is denied.
+	RevokeVAEAccessGrantWithHistory(ctx context.Context, requestID, revokedBy string) error
 	// CreateAccessRequest stores a new access request.
 	CreateAccessRequest(ctx context.Context, req types.AccessRequest) error
 	// ApplyAccessReview applies a review to a request in the backend and returns the post-application state.

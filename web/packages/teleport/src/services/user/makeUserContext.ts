@@ -27,6 +27,8 @@ export default function makeUserContext(json: any): UserContext {
   const accessRequestId = json.accessRequestId;
   const canRequestRootAccess = json.canRequestRootAccess;
   const canUseRootWithoutRequest = json.canUseRootWithoutRequest;
+  const canManageVAEAccess = json.canManageVAEAccess;
+  const canActivateVAEAccess = json.canActivateVAEAccess;
 
   const cluster = makeCluster(json.cluster);
   const acl = makeAcl(json.userAcl);
@@ -49,6 +51,10 @@ export default function makeUserContext(json: any): UserContext {
     }),
     ...(typeof canUseRootWithoutRequest === 'boolean' && {
       canUseRootWithoutRequest,
+    }),
+    ...(typeof canManageVAEAccess === 'boolean' && { canManageVAEAccess }),
+    ...(typeof canActivateVAEAccess === 'boolean' && {
+      canActivateVAEAccess,
     }),
     allowedSearchAsRoles,
     passwordState,

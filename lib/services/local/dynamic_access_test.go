@@ -274,12 +274,152 @@ func Test_DynamicAccessService_RentARootClaimLifecycle(t *testing.T) {
 	_, err = service.CreateAccessRequestV2(ctx, freshAfterDenial)
 	require.NoError(t, err)
 	require.NotEqual(t, first.GetName(), freshAfterDenial.GetName())
+	// Retrying an old denial must not release a newer request's reservation.
+	_, err = service.SetAccessRequestState(ctx, types.AccessRequestUpdate{RequestID: first.GetName(), State: types.RequestState_DENIED})
+	require.NoError(t, err)
+	_, err = service.CreateAccessRequestV2(ctx, newScopedRentARootAccessRequest(t, "alice", "cluster", "node-1", created))
+	require.True(t, trace.IsAlreadyExists(err), "the newer root request must retain its reservation: %v", err)
 
 	clock.Advance(teleport.RentARootPendingDuration)
 	freshAfterExpiry := newScopedRentARootAccessRequest(t, "alice", "cluster", "node-2", clock.Now())
 	_, err = service.CreateAccessRequestV2(ctx, freshAfterExpiry)
 	require.NoError(t, err)
 	require.NotEqual(t, differentNode.GetName(), freshAfterExpiry.GetName())
+}
+
+func Test_DynamicAccessService_VAEAppClaimIsAtomic(t *testing.T) {
+	ctx := t.Context()
+	created := time.Date(2026, time.November, 25, 12, 0, 0, 0, time.UTC)
+	service := setupDynamicAccessServiceWithClock(t, clockwork.NewFakeClockAt(created))
+	// Separate Auth service instances must coordinate through the backend.
+	services := []*DynamicAccessService{service, NewDynamicAccessService(service.Backend)}
+
+	requests := []types.AccessRequest{
+		newVAEAppAccessRequest(t, "alice", "cluster", "app-a", created),
+		newVAEAppAccessRequest(t, "alice", "cluster", "app-b", created),
+	}
+	start := make(chan struct{})
+	errs := make(chan error, len(requests))
+	var wg sync.WaitGroup
+	for i, request := range requests {
+		request := request
+		wg.Go(func() {
+			<-start
+			_, err := services[i].CreateVAEAccessGrantWithHistory(ctx, request, newVAEAccessHistoryRecordForRequest(request))
+			errs <- err
+		})
+	}
+	close(start)
+	wg.Wait()
+	close(errs)
+
+	var success, duplicate int
+	for err := range errs {
+		if err == nil {
+			success++
+		} else {
+			require.True(t, trace.IsAlreadyExists(err), "unexpected error: %v", err)
+			duplicate++
+		}
+	}
+	require.Equal(t, 1, success)
+	require.Equal(t, 1, duplicate)
+
+	stored, err := service.GetAccessRequests(ctx, types.AccessRequestFilter{User: "alice"})
+	require.NoError(t, err)
+	require.Len(t, stored, 1)
+}
+
+func Test_DynamicAccessService_VAEAppClaimLifecycle(t *testing.T) {
+	ctx := t.Context()
+	created := time.Date(2026, time.November, 25, 12, 0, 0, 0, time.UTC)
+	clock := clockwork.NewFakeClockAt(created)
+	service := setupDynamicAccessServiceWithClock(t, clock)
+
+	first := newVAEAppAccessRequest(t, "alice", "cluster", "app-a", created)
+	_, err := service.CreateVAEAccessGrantWithHistory(ctx, first, newVAEAccessHistoryRecordForRequest(first))
+	require.NoError(t, err)
+
+	secondUser := newVAEAppAccessRequest(t, "bob", "cluster", "app-a", created)
+	_, err = service.CreateVAEAccessGrantWithHistory(ctx, secondUser, newVAEAccessHistoryRecordForRequest(secondUser))
+	require.NoError(t, err, "different VAE users must be able to hold grants")
+
+	sameUser := newVAEAppAccessRequest(t, "alice", "cluster", "app-b", created)
+	_, err = service.CreateVAEAccessGrantWithHistory(ctx, sameUser, newVAEAccessHistoryRecordForRequest(sameUser))
+	require.ErrorIs(t, err, trace.AlreadyExists("active VAE application access request already exists"))
+
+	_, err = service.SetAccessRequestState(ctx, types.AccessRequestUpdate{RequestID: first.GetName(), State: types.RequestState_APPROVED})
+	require.NoError(t, err)
+	sameUser = newVAEAppAccessRequest(t, "alice", "cluster", "app-b", created)
+	_, err = service.CreateVAEAccessGrantWithHistory(ctx, sameUser, newVAEAccessHistoryRecordForRequest(sameUser))
+	require.ErrorIs(t, err, trace.AlreadyExists("active VAE application access request already exists"))
+
+	_, err = service.SetAccessRequestState(ctx, types.AccessRequestUpdate{RequestID: first.GetName(), State: types.RequestState_DENIED})
+	require.NoError(t, err)
+	freshAfterDenial := newVAEAppAccessRequest(t, "alice", "cluster", "app-b", created)
+	_, err = service.CreateVAEAccessGrantWithHistory(ctx, freshAfterDenial, newVAEAccessHistoryRecordForRequest(freshAfterDenial))
+	require.NoError(t, err)
+
+	clock.Advance(teleport.VAEAccessMaxDuration)
+	replacement := newVAEAppAccessRequest(t, "alice", "cluster", "app-a", clock.Now())
+	_, err = service.CreateVAEAccessGrantWithHistory(ctx, replacement, newVAEAccessHistoryRecordForRequest(replacement))
+	require.NoError(t, err, "claim must be replaceable after its access expiry")
+}
+
+func Test_DynamicAccessService_MalformedVAEAppRequestsDoNotClaim(t *testing.T) {
+	created := time.Date(2026, time.November, 25, 12, 0, 0, 0, time.UTC)
+	tests := []struct {
+		name   string
+		mutate func(types.AccessRequest)
+	}{
+		{
+			name: "wildcard cluster",
+			mutate: func(req types.AccessRequest) {
+				req.SetRequestedResourceAccessIDs([]types.ResourceAccessID{{Id: types.ResourceID{ClusterName: "*", Kind: types.KindApp, Name: "app-a"}}})
+			},
+		},
+		{
+			name: "wildcard application",
+			mutate: func(req types.AccessRequest) {
+				req.SetRequestedResourceAccessIDs([]types.ResourceAccessID{{Id: types.ResourceID{ClusterName: "cluster", Kind: types.KindApp, Name: "*"}}})
+			},
+		},
+		{
+			name: "wrong workflow annotation",
+			mutate: func(req types.AccessRequest) {
+				req.SetSystemAnnotations(map[string][]string{teleport.VAEAccessWorkflowAnnotationKey: {"other"}})
+			},
+		},
+		{
+			name: "wrong resource kind",
+			mutate: func(req types.AccessRequest) {
+				req.SetRequestedResourceAccessIDs([]types.ResourceAccessID{{Id: types.ResourceID{ClusterName: "cluster", Kind: types.KindNode, Name: "node"}}})
+			},
+		},
+		{
+			name: "multiple resources",
+			mutate: func(req types.AccessRequest) {
+				req.SetRequestedResourceAccessIDs([]types.ResourceAccessID{
+					{Id: types.ResourceID{ClusterName: "cluster", Kind: types.KindApp, Name: "app-a"}},
+					{Id: types.ResourceID{ClusterName: "cluster", Kind: types.KindApp, Name: "app-b"}},
+				})
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			service := setupDynamicAccessServiceWithClock(t, clockwork.NewFakeClockAt(created))
+			malformed := newVAEAppAccessRequest(t, "alice", "cluster", "app-a", created)
+			tt.mutate(malformed)
+			_, _, claimed := vaeAppClaim(malformed)
+			require.False(t, claimed)
+			_, err := service.CreateAccessRequestV2(t.Context(), malformed)
+			require.NoError(t, err)
+
+			_, err = service.CreateAccessRequestV2(t.Context(), newVAEAppAccessRequest(t, "alice", "cluster", "app-b", created))
+			require.NoError(t, err, "malformed VAE request must not reserve an app claim")
+		})
+	}
 }
 
 func Test_DynamicAccessService_RentARootApprovalThenDenialWins(t *testing.T) {
@@ -496,6 +636,43 @@ func newScopedRentARootAccessRequest(t *testing.T, user, clusterName, nodeName s
 	req.SetAccessExpiry(created.Add(teleport.RentARootPendingDuration))
 	req.SetExpiry(created.Add(teleport.RentARootPendingDuration))
 	return req
+}
+
+func newVAEAppAccessRequest(t *testing.T, user, clusterName, appName string, created time.Time) types.AccessRequest {
+	t.Helper()
+	req, err := services.NewAccessRequestWithResources(user, []string{teleport.VAEAppAccessRequestRole}, []types.ResourceAccessID{{
+		Id: types.ResourceID{
+			ClusterName: clusterName,
+			Kind:        types.KindApp,
+			Name:        appName,
+		},
+	}})
+	require.NoError(t, err)
+	req.SetCreationTime(created)
+	req.SetSystemAnnotations(map[string][]string{
+		teleport.VAEAccessWorkflowAnnotationKey: {teleport.VAEAccessWorkflowAnnotationValue},
+		teleport.VAEAccessTTLAnnotationKey:      {"180"},
+	})
+	req.SetAccessExpiry(created.Add(teleport.VAEAccessMaxDuration))
+	req.SetExpiry(created.Add(teleport.VAEAccessMaxDuration))
+	return req
+}
+
+func newVAEAccessHistoryRecordForRequest(req types.AccessRequest) types.VAEAccessHistoryRecord {
+	resource := req.GetAllRequestedResourceIDs()[0].GetResourceID()
+	if req.GetRequestReason() == "" {
+		req.SetRequestReason("test VAE access")
+	}
+	return types.VAEAccessHistoryRecord{
+		RequestID:       req.GetName(),
+		ClusterName:     resource.ClusterName,
+		Username:        req.GetUser(),
+		ApplicationName: resource.Name,
+		GrantedBy:       "pm",
+		Reason:          req.GetRequestReason(),
+		GrantedAt:       req.GetCreationTime(),
+		ExpiresAt:       req.GetAccessExpiry(),
+	}
 }
 
 func rentARootAnnotations() map[string][]string {

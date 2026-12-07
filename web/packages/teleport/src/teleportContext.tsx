@@ -197,6 +197,8 @@ class TeleportContext implements types.Context {
         userContext.getAccessRequestAccess().list &&
         userContext.getAccessRequestAccess().read &&
         userContext.getAccessRequestAccess().edit,
+      vaeAccessManager: Boolean(userContext.state?.canManageVAEAccess),
+      vaeAccessActivation: Boolean(userContext.state?.canActivateVAEAccess),
       newAccessRequest: userContext.getAccessRequestAccess().create,
       downloadCenter: userContext.hasDownloadCenterListAccess(),
       supportLink: userContext.hasSupportPageLinkAccess(),
@@ -269,6 +271,8 @@ export const disabledFeatureFlags: types.FeatureFlags = {
   listTokens: false,
   accessRequests: false,
   rootAccessRequests: false,
+  vaeAccessManager: false,
+  vaeAccessActivation: false,
   downloadCenter: false,
   supportLink: false,
   discover: false,

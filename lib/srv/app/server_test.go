@@ -22,6 +22,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"errors"
 	"fmt"
 	"io"
 	"maps"
@@ -72,7 +73,9 @@ import (
 	"github.com/gravitational/teleport/lib/modules"
 	"github.com/gravitational/teleport/lib/services"
 	"github.com/gravitational/teleport/lib/session"
+	"github.com/gravitational/teleport/lib/srv"
 	"github.com/gravitational/teleport/lib/srv/app/common"
+	"github.com/gravitational/teleport/lib/tlsca"
 	"github.com/gravitational/teleport/lib/utils"
 	"github.com/gravitational/teleport/lib/utils/log/logtest"
 )
@@ -1170,6 +1173,140 @@ loop:
 		require.NoError(t, err)
 		require.Equal(t, "Forbidden", strings.TrimSpace(string(buf)))
 	})
+}
+
+// TestVAEAppAccessConnectionMonitorDisconnectsOnRevocation verifies that the
+// application connection monitor used by the app handler closes an active VAE
+// application connection when its grant is revoked, and that an existing lock
+// also prevents reconnecting with the old certificate.
+func TestVAEAppAccessConnectionMonitorDisconnectsOnRevocation(t *testing.T) {
+	s := SetUpSuite(t)
+	requestID := "vae-app-access-request"
+	monitor, authzCtx := s.newVAEAppAccessConnectionMonitor(t, requestID, s.clock.Now().Add(time.Hour))
+
+	lockWatch, err := s.lockWatcher.Subscribe(s.closeContext)
+	require.NoError(t, err)
+	defer lockWatch.Close()
+
+	client, server := net.Pipe()
+	defer client.Close()
+	ctx, _, err := monitor.MonitorConn(s.closeContext, authzCtx, server)
+	require.NoError(t, err)
+	require.NoError(t, ctx.Err())
+	setMonitorConnectionReadDeadline(t, client)
+
+	lock, err := types.NewLock("vae-app-access-"+requestID, types.LockSpecV2{
+		Target: types.LockTarget{AccessRequest: requestID},
+	})
+	require.NoError(t, err)
+	require.NoError(t, s.tlsServer.Auth().UpsertLock(s.closeContext, lock))
+	t.Cleanup(func() {
+		require.NoError(t, s.tlsServer.Auth().DeleteLock(s.closeContext, lock.GetName()))
+	})
+	s.waitForLockPut(t, lockWatch, lock.GetName())
+	requireMonitorConnectionClosed(t, client)
+	require.Error(t, ctx.Err())
+
+	// The old grant certificate still carries the request ID, so the same
+	// request-target lock must immediately reject a new connection as well.
+	reconnectClient, reconnectServer := net.Pipe()
+	defer reconnectClient.Close()
+	setMonitorConnectionReadDeadline(t, reconnectClient)
+	reconnectCtx, _, err := monitor.MonitorConn(s.closeContext, authzCtx, reconnectServer)
+	require.NoError(t, err)
+	requireMonitorConnectionClosed(t, reconnectClient)
+	require.Error(t, reconnectCtx.Err())
+}
+
+// TestVAEAppAccessConnectionMonitorDisconnectsOnExpiry verifies that the
+// temporary role's disconnect_expired_cert option terminates an active app
+// connection when the exact VAE grant certificate expires.
+func TestVAEAppAccessConnectionMonitorDisconnectsOnExpiry(t *testing.T) {
+	s := SetUpSuite(t)
+	expires := s.clock.Now().Add(time.Minute)
+	monitor, authzCtx := s.newVAEAppAccessConnectionMonitor(t, "vae-app-access-request", expires)
+
+	client, server := net.Pipe()
+	defer client.Close()
+	ctx, _, err := monitor.MonitorConn(s.closeContext, authzCtx, server)
+	require.NoError(t, err)
+	require.NoError(t, ctx.Err())
+	setMonitorConnectionReadDeadline(t, client)
+
+	// MonitorConn waits until its goroutine is ready; wait for the certificate
+	// timer itself before advancing the fake clock.
+	s.clock.BlockUntil(1)
+	s.clock.Advance(time.Minute)
+	requireMonitorConnectionClosed(t, client)
+	require.Error(t, ctx.Err())
+}
+
+func (s *Suite) newVAEAppAccessConnectionMonitor(t *testing.T, requestID string, expires time.Time) (*srv.ConnectionMonitor, *authz.Context) {
+	t.Helper()
+
+	baseRole, err := types.NewRole(teleport.VAEBaseRole, types.RoleSpecV6{})
+	require.NoError(t, err)
+	_, err = s.tlsServer.Auth().UpsertRole(s.closeContext, baseRole)
+	require.NoError(t, err)
+	temporaryRole, err := types.NewRole(teleport.VAEAppAccessRequestRole, types.RoleSpecV6{
+		Options: types.RoleOptions{DisconnectExpiredCert: types.NewBool(true)},
+	})
+	require.NoError(t, err)
+	_, err = s.tlsServer.Auth().UpsertRole(s.closeContext, temporaryRole)
+	require.NoError(t, err)
+
+	identity := authz.LocalUser{
+		Username: s.user.GetName(),
+		Identity: tlsca.Identity{
+			Username:       s.user.GetName(),
+			Groups:         []string{teleport.VAEBaseRole, teleport.VAEAppAccessRequestRole},
+			ActiveRequests: []string{requestID},
+			Expires:        expires,
+		},
+	}
+	authzCtx, err := authz.ContextForLocalUser(s.closeContext, identity, s.authServer.AuthServer.Services, "root.example.com", true)
+	require.NoError(t, err)
+	require.Contains(t, authzCtx.LockTargets(), types.LockTarget{AccessRequest: requestID})
+
+	monitor, err := srv.NewConnectionMonitor(srv.ConnectionMonitorConfig{
+		AccessPoint:    s.authClient,
+		LockWatcher:    s.lockWatcher,
+		Clock:          s.clock,
+		ServerID:       s.hostUUID,
+		Emitter:        s.authClient,
+		EmitterContext: s.closeContext,
+		Logger:         logtest.NewLogger(),
+	})
+	require.NoError(t, err)
+	return monitor, authzCtx
+}
+
+func (s *Suite) waitForLockPut(t *testing.T, watch types.Watcher, name string) {
+	t.Helper()
+	for {
+		select {
+		case event := <-watch.Events():
+			if event.Type == types.OpPut && event.Resource.GetName() == name {
+				return
+			}
+		case <-watch.Done():
+			t.Fatal("lock watcher closed while waiting for lock event")
+		}
+	}
+}
+
+func setMonitorConnectionReadDeadline(t *testing.T, conn net.Conn) {
+	t.Helper()
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(2*time.Second)))
+}
+
+func requireMonitorConnectionClosed(t *testing.T, conn net.Conn) {
+	t.Helper()
+	_, err := conn.Read(make([]byte, 1))
+	require.Error(t, err)
+	var netErr net.Error
+	require.False(t, errors.As(err, &netErr) && netErr.Timeout(), "connection read timed out instead of closing: %v", err)
+	require.True(t, errors.Is(err, io.EOF) || errors.Is(err, net.ErrClosed) || errors.Is(err, io.ErrClosedPipe), "expected peer closure, got %v", err)
 }
 
 // TestAWSConsoleRedirect verifies AWS management console access.

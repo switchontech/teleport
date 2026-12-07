@@ -61,6 +61,7 @@ import { UnifiedResource } from 'teleport/services/agents';
 import { FeatureFlags } from 'teleport/types';
 import { useUser } from 'teleport/User/UserContext';
 import useStickyClusterId from 'teleport/useStickyClusterId';
+import { VaeDesktopAccess } from 'teleport/VaeAccess/ActivateVaeAccess';
 
 import { ResourceActionButton } from './ResourceActionButton';
 import { StatusInfo } from './StatusInfo';
@@ -337,6 +338,27 @@ export function ClusterResources({
             <Flex alignItems="center" justifyContent="space-between" mb={3}>
               <ServersideSearchPanel params={params} setParams={setParams} />
             </Flex>
+            {flags.vaeAccessActivation && (
+              <Box mb={3}>
+                <VaeDesktopAccess
+                  clusterId={clusterId}
+                  onActivated={() => {
+                    if (
+                      params.search ||
+                      params.query ||
+                      params.pinnedOnly ||
+                      params.statuses?.length ||
+                      params.kinds?.length
+                    ) {
+                      // Filter changes trigger a fresh fetch with the new parameters.
+                      setParams({ sort: params.sort, pinnedOnly: false });
+                    } else {
+                      return fetch({ clear: true });
+                    }
+                  }}
+                />
+              </Box>
+            )}
           </>
         }
       />

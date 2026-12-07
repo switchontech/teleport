@@ -77,6 +77,8 @@ import { TrustedClusters } from './TrustedClusters';
 import { NavTitle, type FeatureFlags, type TeleportFeature } from './types';
 import { UnifiedResources } from './UnifiedResources';
 import { Users } from './Users';
+import { ActivateVaeAccess } from './VaeAccess/ActivateVaeAccess';
+import { VaeAccess } from './VaeAccess/VaeAccess';
 import { WorkloadIdentities } from './WorkloadIdentity/WorkloadIdentities';
 
 // to promote feature discoverability, most features should be visible in the navigation even if a user doesnt have access.
@@ -134,6 +136,46 @@ export class FeatureRootAccessRequests implements TeleportFeature {
     },
     searchableTags: ['requests', 'root access'],
   };
+}
+
+export class FeatureVAEAccess implements TeleportFeature {
+  category = NavigationCategory.ZeroTrustAccess;
+
+  route = {
+    title: 'VAE Access',
+    path: cfg.routes.vaeAccess,
+    exact: true,
+    component: VaeAccess,
+  };
+
+  hasAccess(flags: FeatureFlags): boolean {
+    return flags.vaeAccessManager;
+  }
+
+  navigationItem = {
+    title: NavTitle.VAEAccess,
+    icon: Laptop,
+    exact: true,
+    getLink() {
+      return cfg.getVAEAccessRoute();
+    },
+    searchableTags: ['vae', 'remote desktop', 'application access'],
+  };
+}
+
+// This entry is available only to VAE users with the server-derived activation
+// capability and never exposes the PM workflow.
+export class FeatureActivateVAEAccess implements TeleportFeature {
+  route = {
+    title: 'Activate remote desktop',
+    path: cfg.routes.vaeAccessActivate,
+    exact: true,
+    component: ActivateVaeAccess,
+  };
+
+  hasAccess(flags: FeatureFlags): boolean {
+    return flags.vaeAccessActivation;
+  }
 }
 
 export class FeatureJoinTokens implements TeleportFeature {
@@ -1005,6 +1047,8 @@ export function getOSSFeatures(): TeleportFeature[] {
     // - Identity
     new AccessRequests(),
     new FeatureRootAccessRequests(),
+    new FeatureVAEAccess(),
+    new FeatureActivateVAEAccess(),
     new FeatureLocks(),
     new FeatureNewLock(),
     new FeatureWorkloadIdentity(),

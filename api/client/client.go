@@ -1281,6 +1281,41 @@ func (c *Client) ListAccessRequests(ctx context.Context, req *proto.ListAccessRe
 	return rsp, trace.Wrap(err)
 }
 
+// ListVAEAccessHistory gets completed VAE grant snapshots.
+func (c *Client) ListVAEAccessHistory(ctx context.Context, query types.VAEAccessHistoryQuery) (*types.VAEAccessHistoryPage, error) {
+	rsp, err := c.grpc.ListVAEAccessHistory(ctx, &proto.ListVAEAccessHistoryRequest{
+		ClusterName: query.ClusterName,
+		PageSize:    query.PageSize,
+		PageToken:   query.PageToken,
+	})
+	if err != nil {
+		return nil, trace.Wrap(err)
+	}
+	page := &types.VAEAccessHistoryPage{NextPageToken: rsp.NextPageToken}
+	for _, item := range rsp.Items {
+		if item == nil {
+			continue
+		}
+		page.Items = append(page.Items, types.VAEAccessHistoryRecord{
+			RequestID:              item.RequestID,
+			ClusterName:            item.ClusterName,
+			Username:               item.Username,
+			ApplicationName:        item.ApplicationName,
+			ApplicationDisplayName: item.ApplicationDisplayName,
+			GrantedBy:              item.GrantedBy,
+			Reason:                 item.Reason,
+			GrantedAt:              item.GrantedAt,
+			ExpiresAt:              item.ExpiresAt,
+			RevokedAt:              &item.RevokedAt,
+			RevokedBy:              item.RevokedBy,
+		})
+		if item.RevokedAt.IsZero() {
+			page.Items[len(page.Items)-1].RevokedAt = nil
+		}
+	}
+	return page, nil
+}
+
 // ListAllAccessRequests aggregates all access requests via the ListAccessRequests api. This is equivalent to calling GetAccessRequests
 // except that it supports custom sort order/indexes. Calling this method rather than ListAccessRequests also provides the advantage
 // that it can fallback to calling the old GetAccessRequests grpc method if it encounters and outdated control plane. For that reason,

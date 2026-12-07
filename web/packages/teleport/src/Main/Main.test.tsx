@@ -16,8 +16,9 @@
  * along with this program.  If not, see <http://www.gnu.org/licenses/>.
  */
 
+import { createMemoryHistory } from 'history';
 import { http, HttpResponse } from 'msw';
-import { MemoryRouter } from 'react-router';
+import { MemoryRouter, Router } from 'react-router';
 
 import { ButtonPrimary } from 'design/Button';
 import { ListThin } from 'design/Icon';
@@ -28,6 +29,7 @@ import {
   render,
   screen,
   server,
+  waitFor,
 } from 'design/utils/testing';
 import { InfoGuideButton } from 'shared/components/SlidingSidePanel/InfoGuide/InfoGuide';
 import {
@@ -40,6 +42,7 @@ import { Context, ContextProvider } from 'teleport';
 import { apps } from 'teleport/Apps/fixtures';
 import { events } from 'teleport/Audit/fixtures';
 import { clusters } from 'teleport/Clusters/fixtures';
+import cfg from 'teleport/config';
 import { databases } from 'teleport/Databases/fixtures';
 import { desktops } from 'teleport/Desktops/fixtures';
 import { getOSSFeatures } from 'teleport/features';
@@ -115,6 +118,34 @@ test('renders', () => {
 
   expect(screen.getByTestId('teleport-logo')).toBeInTheDocument();
   expect(screen.queryAllByTestId(/toast-note/i)).toHaveLength(0);
+});
+
+test('sends a base VAE login to all resources', async () => {
+  mockUserContextProviderWith(makeTestUserContext());
+  const ctx = createTeleportContext();
+  ctx.storeUser.setState({
+    ...ctx.storeUser.state,
+    canActivateVAEAccess: true,
+  });
+  const history = createMemoryHistory({ initialEntries: [cfg.routes.root] });
+
+  render(
+    <Router history={history}>
+      <LayoutContextProvider>
+        <ContextProvider ctx={ctx}>
+          <ToastNotificationProvider>
+            <Main features={[]} />
+          </ToastNotificationProvider>
+        </ContextProvider>
+      </LayoutContextProvider>
+    </Router>
+  );
+
+  await waitFor(() =>
+    expect(history.location.pathname).toBe(
+      cfg.getUnifiedResourcesRoute(cfg.proxyCluster)
+    )
+  );
 });
 
 test('toggle rendering of info guide panel', async () => {

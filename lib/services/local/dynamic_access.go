@@ -62,19 +62,7 @@ func (s *DynamicAccessService) CreateAccessRequest(ctx context.Context, req type
 
 // CreateAccessRequestV2 stores a new access request.
 func (s *DynamicAccessService) CreateAccessRequestV2(ctx context.Context, req types.AccessRequest) (types.AccessRequest, error) {
-	if req.GetCreationTime().IsZero() {
-		req.SetCreationTime(time.Now().UTC())
-	}
-	if err := services.ValidateAccessRequest(req); err != nil {
-		return nil, trace.Wrap(err)
-	}
-	if req.GetDryRun() {
-		return nil, trace.BadParameter("dry run access request made it to DynamicAccessService, this is a bug")
-	}
-	if req.GetLongTermResourceGrouping() != nil {
-		return nil, trace.BadParameter("long term resource grouping should not be persisted, this is a bug")
-	}
-	item, err := itemFromAccessRequest(req)
+	item, err := prepareAccessRequestForCreate(req)
 	if err != nil {
 		return nil, trace.Wrap(err)
 	}
@@ -84,11 +72,30 @@ func (s *DynamicAccessService) CreateAccessRequestV2(ctx context.Context, req ty
 		}
 		return req, nil
 	}
+	if _, _, ok := vaeAppClaim(req); ok {
+		return nil, trace.BadParameter("VAE application access requests require a history snapshot")
+	}
 	if _, err := s.Create(ctx, item); err != nil {
 		return nil, trace.Wrap(err)
 	}
 
 	return req, nil
+}
+
+func prepareAccessRequestForCreate(req types.AccessRequest) (backend.Item, error) {
+	if req.GetCreationTime().IsZero() {
+		req.SetCreationTime(time.Now().UTC())
+	}
+	if err := services.ValidateAccessRequest(req); err != nil {
+		return backend.Item{}, trace.Wrap(err)
+	}
+	if req.GetDryRun() {
+		return backend.Item{}, trace.BadParameter("dry run access request made it to DynamicAccessService, this is a bug")
+	}
+	if req.GetLongTermResourceGrouping() != nil {
+		return backend.Item{}, trace.BadParameter("long term resource grouping should not be persisted, this is a bug")
+	}
+	return itemFromAccessRequest(req)
 }
 
 // SetAccessRequestState updates the state of an existing access request.
@@ -176,7 +183,7 @@ func (s *DynamicAccessService) SetAccessRequestState(ctx context.Context, params
 		if err != nil {
 			return nil, trace.Wrap(err)
 		}
-		if err := s.updateRentARootDenial(ctx, req, *item, newItem, isRentARoot && params.State.IsDenied()); err != nil {
+		if err := s.updateAccessRequestClaimDenial(ctx, req, *item, newItem, params.State.IsDenied()); err != nil {
 			if trace.IsCompareFailed(err) {
 				select {
 				case <-retry.After():
@@ -193,10 +200,18 @@ func (s *DynamicAccessService) SetAccessRequestState(ctx context.Context, params
 	return nil, trace.CompareFailed("too many concurrent writes to access request %s, try again later", params.RequestID)
 }
 
-// createRentARootAccessRequest atomically creates the request and its private
-// tuple claim. The claim is an internal backend item rather than a resource so
-// it cannot be observed or modified through the public API.
 func (s *DynamicAccessService) createRentARootAccessRequest(ctx context.Context, req types.AccessRequest, requestItem backend.Item, claimKey backend.Key, claimExpiry time.Time) error {
+	return s.createClaimedAccessRequest(ctx, req, requestItem, claimKey, claimExpiry, s.rentARootClaimIsActive, "root", "too many concurrent root access requests for the same node")
+}
+
+func (s *DynamicAccessService) createVAEAppAccessRequest(ctx context.Context, req types.AccessRequest, requestItem backend.Item, claimKey backend.Key, claimExpiry time.Time) error {
+	return s.createClaimedAccessRequest(ctx, req, requestItem, claimKey, claimExpiry, s.vaeAppClaimIsActive, "VAE application", "too many concurrent VAE application access requests")
+}
+
+// createClaimedAccessRequest atomically creates the request and its private
+// claim. The claim is an internal backend item rather than a resource so it
+// cannot be observed or modified through the public API.
+func (s *DynamicAccessService) createClaimedAccessRequest(ctx context.Context, req types.AccessRequest, requestItem backend.Item, claimKey backend.Key, claimExpiry time.Time, claimIsActive func(context.Context, backend.Item, types.AccessRequest) (bool, error), workflow, retryError string, extraActions ...backend.ConditionalAction) error {
 	claimItem := backend.Item{
 		Key:     claimKey,
 		Value:   []byte(req.GetName()),
@@ -212,17 +227,17 @@ func (s *DynamicAccessService) createRentARootAccessRequest(ctx context.Context,
 		case err != nil:
 			return trace.Wrap(err)
 		default:
-			active, err := s.rentARootClaimIsActive(ctx, *existingClaim, req)
+			active, err := claimIsActive(ctx, *existingClaim, req)
 			if err != nil {
 				return trace.Wrap(err)
 			}
 			if active {
-				return trace.AlreadyExists("active root access request already exists")
+				return trace.AlreadyExists("active %s access request already exists", workflow)
 			}
 			claimCondition = backend.Revision(existingClaim.Revision)
 		}
 
-		_, err = s.AtomicWrite(ctx, []backend.ConditionalAction{
+		actions := []backend.ConditionalAction{
 			{
 				Key:       requestItem.Key,
 				Condition: backend.NotExists(),
@@ -233,7 +248,9 @@ func (s *DynamicAccessService) createRentARootAccessRequest(ctx context.Context,
 				Condition: claimCondition,
 				Action:    backend.Put(claimItem),
 			},
-		})
+		}
+		actions = append(actions, extraActions...)
+		_, err = s.AtomicWrite(ctx, actions)
 		if err == nil {
 			return nil
 		}
@@ -241,7 +258,7 @@ func (s *DynamicAccessService) createRentARootAccessRequest(ctx context.Context,
 			return trace.Wrap(err)
 		}
 	}
-	return trace.CompareFailed("too many concurrent root access requests for the same node")
+	return trace.CompareFailed("%s", retryError)
 }
 
 func (s *DynamicAccessService) rentARootClaimIsActive(ctx context.Context, claim backend.Item, candidate types.AccessRequest) (bool, error) {
@@ -260,15 +277,31 @@ func (s *DynamicAccessService) rentARootClaimIsActive(ctx context.Context, claim
 	return now.Before(req.Expiry()) && (req.GetState().IsPending() || req.GetState().IsApproved()), nil
 }
 
-// updateRentARootDenial preserves denial-wins behavior while atomically
-// releasing the active tuple claim for a request that is now denied.
-func (s *DynamicAccessService) updateRentARootDenial(ctx context.Context, req types.AccessRequest, oldItem, newItem backend.Item, denyRentARoot bool) error {
-	if !denyRentARoot {
+func (s *DynamicAccessService) vaeAppClaimIsActive(ctx context.Context, claim backend.Item, candidate types.AccessRequest) (bool, error) {
+	req, err := s.getAccessRequest(ctx, string(claim.Value))
+	if trace.IsNotFound(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, trace.Wrap(err)
+	}
+	claimKey, _, ok := vaeAppClaim(req)
+	if !ok || claimKey.String() != vaeAppClaimKey(candidate).String() {
+		return false, nil
+	}
+	now := s.Clock().Now().UTC()
+	return now.Before(req.Expiry()) && (req.GetState().IsPending() || req.GetState().IsApproved()), nil
+}
+
+// updateAccessRequestClaimDenial preserves denial-wins behavior while atomically
+// releasing a matching private claim for a request that is now denied.
+func (s *DynamicAccessService) updateAccessRequestClaimDenial(ctx context.Context, req types.AccessRequest, oldItem, newItem backend.Item, denied bool) error {
+	if !denied {
 		_, err := s.ConditionalUpdate(ctx, newItem)
 		return trace.Wrap(err)
 	}
 
-	claimKey, _, ok := rentARootClaim(req)
+	claimKey, _, ok := accessRequestClaim(req)
 	if !ok {
 		_, err := s.ConditionalUpdate(ctx, newItem)
 		return trace.Wrap(err)
@@ -654,6 +687,7 @@ const (
 	accessRequestsPrefix         = "access_requests"
 	accessRequestPromotionPrefix = "access_request_promotions"
 	rentARootClaimPrefix         = "rent_a_root_claims"
+	vaeAppClaimPrefix            = "vae_app_claims"
 	maxCmpAttempts               = 7
 	retryPeriod                  = 2048 * time.Millisecond
 )
@@ -688,12 +722,57 @@ func rentARootClaimKey(req types.AccessRequest) backend.Key {
 }
 
 func rentARootClaimKeyFor(user, clusterName, nodeName string) backend.Key {
+	return hashedClaimKey(rentARootClaimPrefix, user, clusterName, nodeName)
+}
+
+// vaeAppClaim returns the private backend key and the longest possible active
+// window for an exact VAE application access request. The key intentionally
+// excludes the app name so a VAE user can hold at most one grant per cluster.
+func vaeAppClaim(req types.AccessRequest) (backend.Key, time.Time, bool) {
+	if !teleport.IsVAEAppAccessRequest(req.GetRoles(), req.GetSystemAnnotations()) {
+		return backend.Key{}, time.Time{}, false
+	}
+	resources := req.GetAllRequestedResourceIDs()
+	if len(resources) != 1 || resources[0].GetConstraints() != nil {
+		return backend.Key{}, time.Time{}, false
+	}
+	resource := resources[0].GetResourceID()
+	if req.GetUser() == "" || resource.ClusterName == "" || resource.ClusterName == "*" || resource.Kind != types.KindApp || resource.Name == "" || resource.Name == "*" || resource.SubResourceName != "" {
+		return backend.Key{}, time.Time{}, false
+	}
+	expires := req.Expiry()
+	if accessExpiry := req.GetAccessExpiry(); expires.Before(accessExpiry) {
+		expires = accessExpiry
+	}
+	if expires.IsZero() {
+		return backend.Key{}, time.Time{}, false
+	}
+	return vaeAppClaimKeyFor(req.GetUser(), resource.ClusterName), expires.UTC(), true
+}
+
+func vaeAppClaimKey(req types.AccessRequest) backend.Key {
+	resource := req.GetAllRequestedResourceIDs()[0].GetResourceID()
+	return vaeAppClaimKeyFor(req.GetUser(), resource.ClusterName)
+}
+
+func vaeAppClaimKeyFor(user, clusterName string) backend.Key {
+	return hashedClaimKey(vaeAppClaimPrefix, clusterName, user)
+}
+
+func accessRequestClaim(req types.AccessRequest) (backend.Key, time.Time, bool) {
+	if claimKey, expiry, ok := rentARootClaim(req); ok {
+		return claimKey, expiry, true
+	}
+	return vaeAppClaim(req)
+}
+
+func hashedClaimKey(prefix string, values ...string) backend.Key {
 	hash := sha256.New()
-	for _, value := range []string{user, clusterName, nodeName} {
+	for _, value := range values {
 		var length [4]byte
 		binary.BigEndian.PutUint32(length[:], uint32(len(value)))
 		_, _ = hash.Write(length[:])
 		_, _ = hash.Write([]byte(value))
 	}
-	return backend.NewKey(rentARootClaimPrefix, hex.EncodeToString(hash.Sum(nil)), paramsPrefix)
+	return backend.NewKey(prefix, hex.EncodeToString(hash.Sum(nil)), paramsPrefix)
 }

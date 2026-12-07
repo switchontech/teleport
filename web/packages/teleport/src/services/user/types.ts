@@ -50,6 +50,10 @@ export interface UserContext {
   canRequestRootAccess?: boolean;
   /** Whether permanent roles grant root without a temporary request. */
   canUseRootWithoutRequest?: boolean;
+  /** Server-derived capability for the guarded VAE access manager workflow. */
+  canManageVAEAccess?: boolean;
+  /** Server-derived capability to activate one approved VAE application grant. */
+  canActivateVAEAccess?: boolean;
   allowedSearchAsRoles: string[];
   /** Indicates whether the user has a password set. */
   passwordState: PasswordState;

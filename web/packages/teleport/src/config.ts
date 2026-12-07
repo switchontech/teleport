@@ -182,6 +182,8 @@ const cfg = {
     discover: '/web/discover',
     accessRequest: '/web/accessrequest',
     rootRequests: '/web/root-requests',
+    vaeAccess: '/web/vae-access',
+    vaeAccessActivate: '/web/vae-access/activate',
     apps: '/web/cluster/:clusterId/apps',
     appLauncher: '/web/launch/:fqdn/:clusterId?/:publicAddr?/:arn?',
     support: '/web/support',
@@ -303,6 +305,13 @@ const cfg = {
       '/v1/webapi/sites/:clusterId/rent-a-root/requests/mine',
     rentARootRequestActionPath:
       '/v1/webapi/sites/:clusterId/rent-a-root/requests/:requestId/:action',
+    vaeAccessCatalogPath: '/v1/webapi/sites/:clusterId/vae-access/catalog',
+    vaeAccessGrantsPath: '/v1/webapi/sites/:clusterId/vae-access/grants',
+    vaeAccessGrantRevokePath:
+      '/v1/webapi/sites/:clusterId/vae-access/grants/:requestId/revoke',
+    vaeAccessMinePath: '/v1/webapi/sites/:clusterId/vae-access/mine',
+    vaeAccessHistoryPath:
+      '/v1/webapi/sites/:clusterId/vae-access/history?limit=:limit?&startKey=:startKey?',
     userStatusPath: '/v1/webapi/user/status',
     passwordTokenPath: '/v1/webapi/users/password/token/:tokenId?',
     changeUserPasswordPath: '/v1/webapi/users/password',
@@ -1183,6 +1192,41 @@ const cfg = {
 
   getRentARootRequestsRoute() {
     return cfg.routes.rootRequests;
+  },
+
+  getVAEAccessCatalogUrl(clusterId: string) {
+    return generatePath(cfg.api.vaeAccessCatalogPath, { clusterId });
+  },
+
+  getVAEAccessGrantsUrl(clusterId: string) {
+    return generatePath(cfg.api.vaeAccessGrantsPath, { clusterId });
+  },
+
+  getVAEAccessGrantRevokeUrl(clusterId: string, requestId: string) {
+    return generatePath(cfg.api.vaeAccessGrantRevokePath, {
+      clusterId,
+      requestId,
+    });
+  },
+
+  getVAEAccessMineUrl(clusterId: string) {
+    return generatePath(cfg.api.vaeAccessMinePath, { clusterId });
+  },
+
+  getVAEAccessHistoryUrl(clusterId: string, startKey?: string) {
+    return generatePath(cfg.api.vaeAccessHistoryPath, {
+      clusterId,
+      limit: '25',
+      startKey,
+    });
+  },
+
+  getVAEAccessRoute() {
+    return cfg.routes.vaeAccess;
+  },
+
+  getVAEAccessActivateRoute() {
+    return cfg.routes.vaeAccessActivate;
   },
 
   getUserResetTokenRoute(tokenId = '', invite = true) {

@@ -5,7 +5,9 @@ import (
 	"path/filepath"
 	"slices"
 	"testing"
+	"time"
 
+	"github.com/gravitational/teleport"
 	"github.com/gravitational/teleport/api/types"
 	"github.com/gravitational/teleport/lib/services"
 	"sigs.k8s.io/yaml"
@@ -83,6 +85,60 @@ func TestCloudReadCanViewOnlyOwnSessionsAndNoAuditEvents(t *testing.T) {
 	}
 	if !foundOwnSessions {
 		t.Fatal("cloud-read-access cannot view its own session recordings")
+	}
+}
+
+func TestVAERolesGrantOnlyGuardedApplicationAccess(t *testing.T) {
+	vae := loadRole(t, "vae.yaml")
+	pm := loadRole(t, "pm.yaml")
+	vaeAppAccess := loadRole(t, "vae-app-access.yaml")
+
+	for _, role := range []types.Role{vae, pm} {
+		if len(role.GetLogins(types.Allow)) != 0 || len(role.GetNodeLabels(types.Allow)) != 0 || len(role.GetAppLabels(types.Allow)) != 0 || len(role.GetRules(types.Allow)) != 0 {
+			t.Fatalf("%q grants resource access or mutation permissions", role.GetName())
+		}
+	}
+
+	if len(vaeAppAccess.GetLogins(types.Allow)) != 0 || len(vaeAppAccess.GetNodeLabels(types.Allow)) != 0 {
+		t.Fatal("vae-app-access must not grant SSH or node access")
+	}
+	if got := vaeAppAccess.GetAppLabels(types.Allow); len(got) != 1 || !slices.Equal(got["env"], []string{"plant"}) {
+		t.Fatalf("vae-app-access app labels = %v, want env: plant only", got)
+	}
+	rules := vaeAppAccess.GetRules(types.Allow)
+	if len(rules) != 1 || !slices.Equal(rules[0].Resources, []string{types.KindAppServer}) || !slices.Equal(rules[0].Verbs, []string{types.VerbList, types.VerbRead}) {
+		t.Fatalf("vae-app-access rules = %#v, want app-server list/read only", rules)
+	}
+	if got := vaeAppAccess.GetOptions().MaxSessionTTL.Value(); got != 3*time.Hour {
+		t.Fatalf("vae-app-access max_session_ttl = %v, want 3h", got)
+	}
+	if !vaeAppAccess.GetOptions().DisconnectExpiredCert.Value() {
+		t.Fatal("vae-app-access must disconnect expired certificates")
+	}
+}
+
+func TestVAEAccessWorkflowContract(t *testing.T) {
+	if teleport.VAEBaseRole != "vae" || teleport.VAEManagerRole != "pm" || teleport.VAEAppAccessRequestRole != "vae-app-access" {
+		t.Fatal("VAE role constants do not match the role contracts")
+	}
+	if teleport.VAEAccessWorkflowAnnotationKey != "switchon.io/access-workflow" || teleport.VAEAccessWorkflowAnnotationValue != "vae-app-access" {
+		t.Fatal("VAE workflow annotation constants do not match the workflow contract")
+	}
+	if teleport.VAEAccessMinDuration != 5*time.Minute || teleport.VAEAccessMaxDuration != 3*time.Hour {
+		t.Fatalf("VAE access duration range = %v-%v, want 5m-3h", teleport.VAEAccessMinDuration, teleport.VAEAccessMaxDuration)
+	}
+	exactAnnotations := map[string][]string{
+		teleport.VAEAccessWorkflowAnnotationKey: {teleport.VAEAccessWorkflowAnnotationValue},
+		teleport.VAEAccessTTLAnnotationKey:      {"5"},
+	}
+	if !teleport.IsVAEAppAccessRequest([]string{teleport.VAEAppAccessRequestRole}, exactAnnotations) {
+		t.Fatal("exact VAE app request shape was rejected")
+	}
+	if teleport.IsVAEAppAccessRequest([]string{teleport.VAEAppAccessRequestRole, "other"}, exactAnnotations) {
+		t.Fatal("VAE request with an additional role was accepted")
+	}
+	if teleport.IsVAEAppAccessRequest([]string{teleport.VAEAppAccessRequestRole}, map[string][]string{teleport.VAEAccessWorkflowAnnotationKey: {teleport.VAEAccessWorkflowAnnotationValue}, teleport.VAEAccessTTLAnnotationKey: {"5"}, "other": {"value"}}) {
+		t.Fatal("VAE request with an additional annotation was accepted")
 	}
 }
 

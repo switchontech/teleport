@@ -1118,6 +1118,41 @@ func (g *GRPCServer) ListAccessRequests(ctx context.Context, req *authpb.ListAcc
 	return rsp, trace.Wrap(err)
 }
 
+func (g *GRPCServer) ListVAEAccessHistory(ctx context.Context, req *authpb.ListVAEAccessHistoryRequest) (*authpb.ListVAEAccessHistoryResponse, error) {
+	auth, err := g.authenticate(ctx)
+	if err != nil {
+		return nil, trace.Wrap(err)
+	}
+	page, err := auth.ServerWithRoles.ListVAEAccessHistory(ctx, types.VAEAccessHistoryQuery{
+		ClusterName: req.ClusterName,
+		PageSize:    req.PageSize,
+		PageToken:   req.PageToken,
+	})
+	if err != nil {
+		return nil, trace.Wrap(err)
+	}
+	rsp := &authpb.ListVAEAccessHistoryResponse{NextPageToken: page.NextPageToken}
+	for _, item := range page.Items {
+		record := &authpb.VAEAccessHistoryRecord{
+			RequestID:              item.RequestID,
+			ClusterName:            item.ClusterName,
+			Username:               item.Username,
+			ApplicationName:        item.ApplicationName,
+			ApplicationDisplayName: item.ApplicationDisplayName,
+			GrantedBy:              item.GrantedBy,
+			Reason:                 item.Reason,
+			GrantedAt:              item.GrantedAt,
+			ExpiresAt:              item.ExpiresAt,
+			RevokedBy:              item.RevokedBy,
+		}
+		if item.RevokedAt != nil {
+			record.RevokedAt = *item.RevokedAt
+		}
+		rsp.Items = append(rsp.Items, record)
+	}
+	return rsp, nil
+}
+
 func (g *GRPCServer) CreateAccessRequest(ctx context.Context, req *types.AccessRequestV3) (*emptypb.Empty, error) {
 	return nil, trace.NotImplemented("access request creation API has changed, please update your client to v14 or newer")
 }

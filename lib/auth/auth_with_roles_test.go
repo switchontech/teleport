@@ -12136,6 +12136,69 @@ func TestIsMFARequired_AdminAction(t *testing.T) {
 	}
 }
 
+func TestVAEAppAccessRequestRevocationCreatesAccessRequestLock(t *testing.T) {
+	ctx := t.Context()
+	f := newVAEAppAccessTestFixture(t, ctx)
+	server := f.serverWithRoles(t, f.pmIdentity, authz.AdminActionAuthMFAVerified)
+	grant, err := server.CreateAccessRequestV2(ctx, f.request(t, "vae-user", f.resource))
+	require.NoError(t, err)
+	requests, err := f.pack.tlsServer.Auth().GetAccessRequests(ctx, types.AccessRequestFilter{ID: grant.GetName()})
+	require.NoError(t, err)
+	require.Len(t, requests, 1)
+	require.True(t, requests[0].GetState().IsApproved())
+	require.True(t, teleport.IsVAEAppAccessRequest(requests[0].GetRoles(), requests[0].GetSystemAnnotations()))
+
+	explicitDenyRole, err := types.NewRole("pm-explicit-access-request-update-deny", types.RoleSpecV6{
+		Deny: types.RoleConditions{Rules: []types.Rule{{
+			Resources: []string{types.KindAccessRequest},
+			Verbs:     []string{types.VerbUpdate},
+		}}},
+	})
+	require.NoError(t, err)
+	_, err = f.pack.tlsServer.Auth().UpsertRole(ctx, explicitDenyRole)
+	require.NoError(t, err)
+	identityWithExplicitDeny := f.pmIdentity
+	identityWithExplicitDeny.Identity.Groups = append(identityWithExplicitDeny.Identity.Groups, explicitDenyRole.GetName())
+	withExplicitDeny := f.serverWithRoles(t, identityWithExplicitDeny, authz.AdminActionAuthMFAVerified)
+	require.Error(t, withExplicitDeny.SetAccessRequestState(ctx, types.AccessRequestUpdate{
+		RequestID: grant.GetName(),
+		State:     types.RequestState_DENIED,
+	}))
+	requests, err = f.pack.tlsServer.Auth().GetAccessRequests(ctx, types.AccessRequestFilter{ID: grant.GetName()})
+	require.NoError(t, err)
+	require.Len(t, requests, 1)
+	require.True(t, requests[0].GetState().IsApproved())
+
+	withoutMFA := f.serverWithRoles(t, f.pmIdentity, authz.AdminActionAuthUnauthorized)
+	require.Error(t, withoutMFA.SetAccessRequestState(ctx, types.AccessRequestUpdate{
+		RequestID: grant.GetName(),
+		State:     types.RequestState_DENIED,
+	}))
+	requests, err = f.pack.tlsServer.Auth().GetAccessRequests(ctx, types.AccessRequestFilter{ID: grant.GetName()})
+	require.NoError(t, err)
+	require.Len(t, requests, 1)
+	require.True(t, requests[0].GetState().IsApproved())
+	_, err = f.pack.tlsServer.Auth().GetLock(ctx, "vae-app-access-"+grant.GetName())
+	require.True(t, trace.IsNotFound(err))
+
+	require.NoError(t, server.SetAccessRequestState(ctx, types.AccessRequestUpdate{
+		RequestID: grant.GetName(),
+		State:     types.RequestState_DENIED,
+	}))
+
+	lock, err := f.pack.tlsServer.Auth().GetLock(ctx, "vae-app-access-"+grant.GetName())
+	require.NoError(t, err)
+	require.Equal(t, types.LockTarget{AccessRequest: grant.GetName()}, lock.Target())
+	require.Equal(t, grant.GetCreationTime().UTC().Add(teleport.VAEAccessMaxDuration), lock.Expiry())
+
+	requests, err = f.pack.tlsServer.Auth().GetAccessRequests(ctx, types.AccessRequestFilter{ID: grant.GetName()})
+	require.NoError(t, err)
+	require.Len(t, requests, 1)
+	require.True(t, requests[0].GetState().IsDenied())
+	_, err = f.issueCert(ctx, f.vaeClient, f.pack.tlsServer.Clock().Now().Add(time.Hour), false, grant.GetName())
+	require.Error(t, err)
+}
+
 func TestCloudDefaultPasswordless(t *testing.T) {
 	tt := []struct {
 		name                     string

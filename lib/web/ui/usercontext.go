@@ -23,6 +23,7 @@ import (
 
 	"github.com/gravitational/teleport"
 	"github.com/gravitational/teleport/api/client/proto"
+	"github.com/gravitational/teleport/api/constants"
 	"github.com/gravitational/teleport/api/types"
 	"github.com/gravitational/teleport/lib/services"
 )
@@ -80,6 +81,11 @@ type UserContext struct {
 	// CanUseRootWithoutRequest indicates that a static role grants root without
 	// the temporary root-access role.
 	CanUseRootWithoutRequest *bool `json:"canUseRootWithoutRequest,omitempty"`
+	// CanManageVAEAccess is the opaque capability for the server-guarded PM
+	// workflow. It is derived from static roles only.
+	CanManageVAEAccess bool `json:"canManageVAEAccess"`
+	// CanActivateVAEAccess is set only for users whose sole static role is vae.
+	CanActivateVAEAccess bool `json:"canActivateVAEAccess"`
 	// PasswordState specifies whether the user has a password set or not.
 	PasswordSate types.PasswordState `json:"passwordState"`
 }
@@ -110,6 +116,37 @@ func CanUseRootWithoutRequest(roles services.RoleSet) bool {
 			slices.Contains(role.GetLogins(types.Allow), "root") {
 			return true
 		}
+	}
+	return false
+}
+
+// CanManageVAEAccess reports whether a static pm or super-admin role is
+// present. The temporary VAE role is never a manager capability.
+func CanManageVAEAccess(roles services.RoleSet) bool {
+	for _, role := range roles {
+		if role.GetName() == teleport.VAEManagerRole || role.GetName() == teleport.RentARootPermanentRootRole {
+			return true
+		}
+	}
+	return false
+}
+
+// CanActivateVAEAccess reports whether the user's static role set is exactly
+// vae (apart from Teleport's implicit role).
+func CanActivateVAEAccess(roles services.RoleSet) bool {
+	for _, role := range roles {
+		if role.GetName() == constants.DefaultImplicitRole {
+			continue
+		}
+		if role.GetName() != teleport.VAEBaseRole {
+			return false
+		}
+		for _, other := range roles {
+			if other.GetName() != constants.DefaultImplicitRole && other.GetName() != teleport.VAEBaseRole {
+				return false
+			}
+		}
+		return true
 	}
 	return false
 }
@@ -155,10 +192,12 @@ func NewUserContext(user types.User, userRoles services.RoleSet, features proto.
 	}
 
 	return &UserContext{
-		Name:           user.GetName(),
-		ACL:            acl,
-		AuthType:       authType,
-		AccessStrategy: accessStrategy,
-		PasswordSate:   user.GetPasswordState(),
+		Name:                 user.GetName(),
+		ACL:                  acl,
+		AuthType:             authType,
+		AccessStrategy:       accessStrategy,
+		PasswordSate:         user.GetPasswordState(),
+		CanManageVAEAccess:   CanManageVAEAccess(userRoles),
+		CanActivateVAEAccess: CanActivateVAEAccess(userRoles),
 	}, nil
 }

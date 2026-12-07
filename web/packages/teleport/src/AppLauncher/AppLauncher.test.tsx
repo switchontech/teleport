@@ -21,11 +21,16 @@ import { Router } from 'react-router';
 
 import { render, screen, waitFor } from 'design/utils/testing';
 
+import { ContextProvider } from 'teleport';
 import { Route } from 'teleport/components/Router';
 import cfg from 'teleport/config';
+import { createTeleportContext } from 'teleport/mocks/contexts';
 import api from 'teleport/services/api';
+import { ApiError } from 'teleport/services/api/parseError';
 import service from 'teleport/services/apps';
 import { storageService } from 'teleport/services/storageService';
+import vaeAccessService from 'teleport/services/vaeAccess/vaeAccess';
+import websession from 'teleport/services/websession';
 
 import { AppLauncher } from './AppLauncher';
 
@@ -394,6 +399,121 @@ describe('fqdn is matched', () => {
     expect(screen.getByText(/Failed to parse URL:/i)).toBeInTheDocument();
     expect(windowLocation.replace).not.toHaveBeenCalled();
   });
+});
+
+test('logs out a revoked VAE app session when its active grant is missing', async () => {
+  const ctx = createTeleportContext();
+  ctx.storeUser.setState({
+    accessRequestId: 'request-a',
+    canActivateVAEAccess: true,
+  });
+  const denied = new ApiError({
+    message: 'access denied',
+    response: new Response(null, { status: 403 }),
+  });
+  jest.spyOn(service, 'getAppDetails').mockRejectedValue(denied);
+  jest.spyOn(vaeAccessService, 'fetchMine').mockResolvedValue(null);
+  const logout = jest.spyOn(websession, 'logout').mockImplementation();
+  logout.mockClear();
+  const windowLocation = { replace: jest.fn() };
+
+  render(
+    <ContextProvider ctx={ctx}>
+      <Router
+        history={createMockHistory(
+          'test-app.test.teleport/test.teleport/test-app.test.teleport?state=ABC'
+        )}
+      >
+        <Route path={cfg.routes.appLauncher}>
+          <AppLauncher windowLocation={windowLocation} />
+        </Route>
+      </Router>
+    </ContextProvider>
+  );
+
+  await waitFor(() =>
+    expect(logout).toHaveBeenCalledTimes(1)
+  );
+  expect(screen.queryByText(/access denied/i)).not.toBeInTheDocument();
+});
+
+test('does not switch back while the VAE grant is still active', async () => {
+  const ctx = createTeleportContext();
+  ctx.storeUser.setState({
+    accessRequestId: 'request-a',
+    canActivateVAEAccess: true,
+  });
+  const denied = new ApiError({
+    message: 'access denied',
+    response: new Response(null, { status: 403 }),
+  });
+  jest.spyOn(service, 'getAppDetails').mockRejectedValue(denied);
+  jest.spyOn(vaeAccessService, 'fetchMine').mockResolvedValue({
+    id: 'request-a',
+    applicationName: 'desktop-a',
+    applicationDisplayName: 'Desktop A',
+    reason: 'support',
+    state: 'APPROVED',
+    expires: new Date(Date.now() + 60_000).toISOString(),
+  });
+  const logout = jest.spyOn(websession, 'logout').mockImplementation();
+  logout.mockClear();
+  const windowLocation = { replace: jest.fn() };
+
+  render(
+    <ContextProvider ctx={ctx}>
+      <Router
+        history={createMockHistory(
+          'test-app.test.teleport/test.teleport/test-app.test.teleport?state=ABC'
+        )}
+      >
+        <Route path={cfg.routes.appLauncher}>
+          <AppLauncher windowLocation={windowLocation} />
+        </Route>
+      </Router>
+    </ContextProvider>
+  );
+
+  await screen.findByRole('heading', { name: 'Access Denied' });
+  expect(logout).not.toHaveBeenCalled();
+  expect(windowLocation.replace).not.toHaveBeenCalled();
+});
+
+test('does not log out a VAE user when the grant lookup has a transient error', async () => {
+  const ctx = createTeleportContext();
+  ctx.storeUser.setState({
+    accessRequestId: 'request-a',
+    canActivateVAEAccess: true,
+  });
+  jest.spyOn(service, 'getAppDetails').mockRejectedValue(
+    new ApiError({
+      message: 'access denied',
+      response: new Response(null, { status: 403 }),
+    })
+  );
+  jest
+    .spyOn(vaeAccessService, 'fetchMine')
+    .mockRejectedValue(new TypeError('network failed'));
+  const logout = jest.spyOn(websession, 'logout').mockImplementation();
+  logout.mockClear();
+  const windowLocation = { replace: jest.fn() };
+
+  render(
+    <ContextProvider ctx={ctx}>
+      <Router
+        history={createMockHistory(
+          'test-app.test.teleport/test.teleport/test-app.test.teleport?state=ABC'
+        )}
+      >
+        <Route path={cfg.routes.appLauncher}>
+          <AppLauncher windowLocation={windowLocation} />
+        </Route>
+      </Router>
+    </ContextProvider>
+  );
+
+  await screen.findByRole('heading', { name: 'Access Denied' });
+  expect(logout).not.toHaveBeenCalled();
 });
 
 // stashedFragmentTestCases cover the logged-out flow: the

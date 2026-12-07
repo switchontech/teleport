@@ -75,3 +75,49 @@ func TestRentARootCertificateResourceMustMatchPersistedRequest(t *testing.T) {
 	require.False(t, isExactRentARootNodeResource(constrainedResource))
 	require.False(t, sameRentARootNodeResource(persistedRequestResource, differentCertificateResource))
 }
+
+func TestOSSRoleFeatureSupportAllowsOnlyExactVAEAppConfiguration(t *testing.T) {
+	modulestest.SetTestModules(t, modulestest.Modules{TestBuildType: modules.BuildOSS})
+
+	role := &types.RoleV6{}
+	role.SetAccessRequestConditions(types.Allow, types.AccessRequestConditions{
+		SearchAsRoles: []string{teleport.VAEAppAccessRequestRole},
+		MaxDuration:   types.Duration(teleport.VAEAccessMaxDuration),
+		Reason:        &types.AccessRequestConditionsReason{Mode: types.RequestReasonModeRequired},
+		Annotations: map[string][]string{
+			teleport.VAEAccessWorkflowAnnotationKey: {teleport.VAEAccessWorkflowAnnotationValue},
+		},
+	})
+	require.NoError(t, checkRoleFeatureSupport(role))
+
+	conditions := role.GetAccessRequestConditions(types.Allow)
+	conditions.MaxDuration = types.Duration(time.Hour)
+	role.SetAccessRequestConditions(types.Allow, conditions)
+	require.ErrorContains(t, checkRoleFeatureSupport(role), "only available in enterprise subscriptions")
+}
+
+func TestVAEAppCertificateResourceMustBeExact(t *testing.T) {
+	persistedRequestResource := types.ResourceAccessID{Id: types.ResourceID{
+		ClusterName: "example.com",
+		Kind:        types.KindApp,
+		Name:        "app-a",
+	}}
+	differentCertificateResource := types.ResourceAccessID{Id: types.ResourceID{
+		ClusterName: "example.com",
+		Kind:        types.KindApp,
+		Name:        "app-b",
+	}}
+	wildcardResource := types.ResourceAccessID{Id: types.ResourceID{
+		ClusterName: "example.com",
+		Kind:        types.KindApp,
+		Name:        "*",
+	}}
+	constrainedResource := persistedRequestResource
+	constrainedResource.Constraints = &types.ResourceConstraints{}
+
+	require.True(t, isExactVAEAppResource(persistedRequestResource))
+	require.True(t, isExactVAEAppResource(differentCertificateResource))
+	require.False(t, isExactVAEAppResource(wildcardResource))
+	require.False(t, isExactVAEAppResource(constrainedResource))
+	require.False(t, sameVAEAppResource(persistedRequestResource, differentCertificateResource))
+}

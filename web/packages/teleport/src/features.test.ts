@@ -115,6 +115,41 @@ test('root requests direct route renders and fetches with all review permissions
   );
 });
 
+test('VAE manager navigation is available only from the server capability', () => {
+  const ctx = createTeleportContext();
+  const feature = new features.FeatureVAEAccess();
+
+  ctx.storeUser.setState({ canManageVAEAccess: true });
+  expect(feature.hasAccess(ctx.getFeatureFlags())).toBe(true);
+
+  ctx.storeUser.setState({ canManageVAEAccess: false });
+  expect(feature.hasAccess(ctx.getFeatureFlags())).toBe(false);
+});
+
+test('VAE activation fallback route is available only to VAE users with the server capability', () => {
+  const ctx = createTeleportContext();
+  const feature = new features.FeatureActivateVAEAccess();
+
+  ctx.storeUser.setState({ canActivateVAEAccess: true });
+  expect(feature.hasAccess(ctx.getFeatureFlags())).toBe(true);
+  expect('navigationItem' in feature).toBe(false);
+  expect(
+    features
+      .getOSSFeatures()
+      .filter(candidate => candidate.hasAccess(ctx.getFeatureFlags()))
+      .some(candidate => candidate.route?.path === cfg.routes.vaeAccessActivate)
+  ).toBe(true);
+
+  ctx.storeUser.setState({ canActivateVAEAccess: false });
+  expect(feature.hasAccess(ctx.getFeatureFlags())).toBe(false);
+  expect(
+    features
+      .getOSSFeatures()
+      .filter(candidate => candidate.hasAccess(ctx.getFeatureFlags()))
+      .some(candidate => candidate.route?.path === cfg.routes.vaeAccessActivate)
+  ).toBe(false);
+});
+
 test.each([
   ['list', { ...fullAccess, list: false }],
   ['read', { ...fullAccess, read: false }],

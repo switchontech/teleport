@@ -148,6 +148,26 @@ func TestCanUseRootWithoutRequest(t *testing.T) {
 	require.False(t, CanUseRootWithoutRequest(services.NewRoleSet(&types.RoleV6{})))
 }
 
+func TestVAEAccessCapabilitiesUseStaticRoles(t *testing.T) {
+	t.Parallel()
+
+	pm := &types.RoleV6{Metadata: types.Metadata{Name: teleport.VAEManagerRole}}
+	superAdmin := &types.RoleV6{Metadata: types.Metadata{Name: teleport.RentARootPermanentRootRole}}
+	vae := &types.RoleV6{Metadata: types.Metadata{Name: teleport.VAEBaseRole}}
+	temporary := &types.RoleV6{Metadata: types.Metadata{Name: teleport.VAEAppAccessRequestRole}}
+	viewer := &types.RoleV6{Metadata: types.Metadata{Name: "viewer"}}
+
+	require.True(t, CanManageVAEAccess(services.NewRoleSet(pm)))
+	require.True(t, CanManageVAEAccess(services.NewRoleSet(superAdmin)))
+	require.False(t, CanManageVAEAccess(services.NewRoleSet(temporary)))
+	require.False(t, CanManageVAEAccess(services.NewRoleSet(viewer)))
+
+	require.True(t, CanActivateVAEAccess(services.NewRoleSet(vae)))
+	require.False(t, CanActivateVAEAccess(services.NewRoleSet(vae, temporary)))
+	require.False(t, CanActivateVAEAccess(services.NewRoleSet(temporary)))
+	require.False(t, CanActivateVAEAccess(services.NewRoleSet(viewer)))
+}
+
 func TestUserContextRootAccessCapabilityIsOptionalOutsideOSS(t *testing.T) {
 	t.Parallel()
 

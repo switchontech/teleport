@@ -1925,6 +1925,7 @@ const (
 // runPeriodicOperations runs some periodic bookkeeping operations
 // performed by auth server
 func (a *Server) runPeriodicOperations() {
+	go a.runVAEAppRevocationCleanup()
 	firstReleaseCheck := retryutils.FullJitter(time.Hour * 6)
 
 	// this environment variable is "unstable" since it will be deprecated
@@ -3721,6 +3722,57 @@ func (a *Server) validatedRentARootCertificateExpiry(ctx context.Context, req ce
 	return accessExpiry, requestedResourceAccessID, true
 }
 
+// validatedVAEAppCertificateExpiry reloads the VAE grant and binds an app
+// certificate to its single persisted application resource.
+func (a *Server) validatedVAEAppCertificateExpiry(ctx context.Context, req cert.Request) (time.Time, types.ResourceAccessID, bool) {
+	if req.User == nil || len(req.ActiveRequests) != 1 || req.ActiveRequests[0] == "" || req.TTL <= 0 {
+		return time.Time{}, types.ResourceAccessID{}, false
+	}
+
+	unscoped := req.CheckerContext.CertParams().UnscopedCertParams()
+	if unscoped == nil || len(unscoped.GetAllowedResourceAccessIDs()) != 1 {
+		return time.Time{}, types.ResourceAccessID{}, false
+	}
+
+	accessRequests, err := a.GetAccessRequests(ctx, types.AccessRequestFilter{
+		User: req.User.GetName(),
+		ID:   req.ActiveRequests[0],
+	})
+	if err != nil || len(accessRequests) != 1 {
+		return time.Time{}, types.ResourceAccessID{}, false
+	}
+	accessRequest := accessRequests[0]
+	now := a.clock.Now().UTC()
+	if accessRequest.GetName() != req.ActiveRequests[0] ||
+		accessRequest.GetUser() != req.User.GetName() ||
+		!teleport.IsActiveVAEAppAccessGrant(accessRequest, now) {
+		return time.Time{}, types.ResourceAccessID{}, false
+	}
+
+	accessExpiry := accessRequest.GetAccessExpiry()
+
+	resources := accessRequest.GetAllRequestedResourceIDs()
+	if len(resources) != 1 || !isExactVAEAppResource(resources[0]) || !sameVAEAppResource(resources[0], unscoped.GetAllowedResourceAccessIDs()[0]) {
+		return time.Time{}, types.ResourceAccessID{}, false
+	}
+	clusterName, err := a.GetClusterName(ctx)
+	if err != nil || resources[0].GetResourceID().ClusterName != clusterName.GetClusterName() {
+		return time.Time{}, types.ResourceAccessID{}, false
+	}
+	eligible, err := a.isEligibleVAEApplication(ctx, resources[0].GetResourceID().Name)
+	if err != nil || !eligible {
+		return time.Time{}, types.ResourceAccessID{}, false
+	}
+
+	user, err := a.GetUser(ctx, req.User.GetName(), false)
+	if err != nil || !hasExactVAEBaseRole(user.GetRoles()) ||
+		!sameRentARootRoleSet(unscoped.RoleNames(), []string{teleport.VAEBaseRole, teleport.VAEAppAccessRequestRole}) {
+		return time.Time{}, types.ResourceAccessID{}, false
+	}
+
+	return accessExpiry, resources[0], true
+}
+
 func rentARootNodeResource(accessRequest types.AccessRequest) (types.ResourceAccessID, bool, error) {
 	if !teleport.IsRentARootAccessRequest(accessRequest.GetRoles(), accessRequest.GetSystemAnnotations()) {
 		return types.ResourceAccessID{}, false, nil
@@ -3744,6 +3796,24 @@ func isExactRentARootNodeResource(resourceAccessID types.ResourceAccessID) bool 
 func sameRentARootNodeResource(left, right types.ResourceAccessID) bool {
 	leftID, rightID := left.GetResourceID(), right.GetResourceID()
 	return left.GetConstraints() == nil && right.GetConstraints() == nil &&
+		leftID.ClusterName == rightID.ClusterName &&
+		leftID.Kind == rightID.Kind &&
+		leftID.Name == rightID.Name &&
+		leftID.SubResourceName == rightID.SubResourceName
+}
+
+func isExactVAEAppResource(resourceAccessID types.ResourceAccessID) bool {
+	resourceID := resourceAccessID.GetResourceID()
+	return resourceAccessID.GetConstraints() == nil &&
+		resourceID.ClusterName != "" && resourceID.ClusterName != "*" &&
+		resourceID.Kind == types.KindApp &&
+		resourceID.Name != "" && resourceID.Name != "*" &&
+		resourceID.SubResourceName == ""
+}
+
+func sameVAEAppResource(left, right types.ResourceAccessID) bool {
+	leftID, rightID := left.GetResourceID(), right.GetResourceID()
+	return isExactVAEAppResource(left) && isExactVAEAppResource(right) &&
 		leftID.ClusterName == rightID.ClusterName &&
 		leftID.Kind == rightID.Kind &&
 		leftID.Name == rightID.Name &&
@@ -3780,6 +3850,8 @@ func generateCert(ctx context.Context, a *Server, req cert.Request, caType types
 	var (
 		rentARootAccessExpiry             time.Time
 		rentARootAllowedResourceAccessIDs []types.ResourceAccessID
+		vaeAppAccessExpiry                time.Time
+		vaeAppAllowedResourceAccessIDs    []types.ResourceAccessID
 	)
 	if unscoped := req.CheckerContext.CertParams().UnscopedCertParams(); unscoped != nil {
 		buildType := modules.GetModules().BuildType()
@@ -3802,7 +3874,23 @@ func generateCert(ctx context.Context, a *Server, req cert.Request, caType types
 			}
 			req.TTL = min(req.TTL, remaining)
 		}
-		if allowedResourceAccessIDs := unscoped.GetAllowedResourceAccessIDs(); len(allowedResourceAccessIDs) > 0 && buildType != modules.BuildEnterprise {
+		if slices.Contains(unscoped.RoleNames(), teleport.VAEAppAccessRequestRole) {
+			var (
+				vaeAppResourceAccessID types.ResourceAccessID
+				valid                  bool
+			)
+			vaeAppAccessExpiry, vaeAppResourceAccessID, valid = a.validatedVAEAppCertificateExpiry(ctx, req)
+			if !valid {
+				return nil, trace.AccessDenied("VAE application access requires an approved access request")
+			}
+			vaeAppAllowedResourceAccessIDs = []types.ResourceAccessID{vaeAppResourceAccessID}
+			remaining := vaeAppAccessExpiry.Sub(a.clock.Now().UTC())
+			if remaining <= 0 {
+				return nil, trace.AccessDenied("access request has expired")
+			}
+			req.TTL = min(req.TTL, remaining)
+		}
+		if allowedResourceAccessIDs := unscoped.GetAllowedResourceAccessIDs(); len(allowedResourceAccessIDs) > 0 && buildType != modules.BuildEnterprise && len(vaeAppAllowedResourceAccessIDs) == 0 {
 			return nil, trace.Errorf("resource access requests: %w", ErrRequiresEnterprise)
 		}
 	}
@@ -4052,11 +4140,20 @@ func generateCert(ctx context.Context, a *Server, req cert.Request, caType types
 		// TODO(kiosion): DELETE in 20.0.0
 		allowedResourceIDs, _ = types.UnwrapResourceAccessIDs(allowedResourceAccessIDs)
 	}
+	if len(vaeAppAllowedResourceAccessIDs) > 0 {
+		allowedResourceAccessIDs = vaeAppAllowedResourceAccessIDs
+		allowedResourceIDs, _ = types.UnwrapResourceAccessIDs(allowedResourceAccessIDs)
+	}
 	sshAllowedResourceIDs := allowedResourceIDs
 	sshAllowedResourceAccessIDs := allowedResourceAccessIDs
 	if len(rentARootAllowedResourceAccessIDs) > 0 {
 		sshAllowedResourceAccessIDs = rentARootAllowedResourceAccessIDs
 		sshAllowedResourceIDs, _ = types.UnwrapResourceAccessIDs(sshAllowedResourceAccessIDs)
+	} else if len(vaeAppAllowedResourceAccessIDs) > 0 {
+		// Web sessions always include an SSH certificate. Keep the VAE's exact
+		// application scope on its TLS identity only; its roles grant no SSH access.
+		sshAllowedResourceAccessIDs = nil
+		sshAllowedResourceIDs = nil
 	}
 
 	var signedSSHCert []byte
@@ -5568,7 +5665,11 @@ func (a *Server) getValidatedAccessRequest(ctx context.Context, identity tlsca.I
 		return nil, trace.AccessDenied("access request %q is awaiting approval", accessRequestID)
 	}
 
-	if err := services.ValidateAccessRequestForUser(ctx, a.clock, a, req, identity); err != nil {
+	if isVAEAppAccessRequestCreation(req) {
+		if err := a.validateVAEAppAccessRequestActivation(ctx, req, user); err != nil {
+			return nil, trace.Wrap(err)
+		}
+	} else if err := services.ValidateAccessRequestForUser(ctx, a.clock, a, req, identity); err != nil {
 		return nil, trace.Wrap(err)
 	}
 
@@ -5582,6 +5683,42 @@ func (a *Server) getValidatedAccessRequest(ctx context.Context, identity tlsca.I
 	}
 
 	return req, nil
+}
+
+func (a *Server) validateVAEAppAccessRequestActivation(ctx context.Context, req types.AccessRequest, user string) error {
+	if req.GetUser() != user {
+		return trace.AccessDenied("VAE application access request is not available")
+	}
+	if err := a.validateVAEAppAccessGrantForManager(ctx, req); err != nil {
+		return trace.Wrap(err)
+	}
+	target, err := a.GetUser(ctx, user, false)
+	if err != nil || !hasExactVAEBaseRole(target.GetRoles()) {
+		return trace.AccessDenied("VAE application access request is not available")
+	}
+	resources := req.GetAllRequestedResourceIDs()
+	eligible, err := a.isEligibleVAEApplication(ctx, resources[0].GetResourceID().Name)
+	if err != nil || !eligible {
+		return trace.AccessDenied("VAE application access request is not available")
+	}
+	return nil
+}
+
+// validateVAEAppAccessGrantForManager validates persisted authority only. Live
+// user and application state must not hide a grant that still needs revocation.
+func (a *Server) validateVAEAppAccessGrantForManager(ctx context.Context, req types.AccessRequest) error {
+	if req.GetUser() == "" || !teleport.IsActiveVAEAppAccessGrant(req, a.clock.Now().UTC()) {
+		return trace.AccessDenied("VAE application access request is not available")
+	}
+	resources := req.GetAllRequestedResourceIDs()
+	if len(resources) != 1 || !isExactVAEAppResource(resources[0]) {
+		return trace.AccessDenied("VAE application access request is not available")
+	}
+	clusterName, err := a.GetClusterName(ctx)
+	if err != nil || resources[0].GetResourceID().ClusterName != clusterName.GetClusterName() {
+		return trace.AccessDenied("VAE application access request is not available")
+	}
+	return nil
 }
 
 // ExtractHostID returns host id based on the hostname
@@ -6228,14 +6365,24 @@ func (a *Server) CreateAccessRequestV2(ctx context.Context, req types.AccessRequ
 	now := a.clock.Now().UTC()
 
 	req.SetCreationTime(now)
+	isVAEAppAccessRequest := isVAEAppAccessRequestCreation(req)
 
-	// Always perform variable expansion on creation.
-	expandOpts := services.WithExpandVars(true)
-	if err := services.ValidateAccessRequestForUser(ctx, a.clock, a, req, identity, expandOpts); err != nil {
-		return nil, trace.Wrap(err)
-	}
-	if err := a.validateRentARootAccessRequestCreation(ctx, req, identity); err != nil {
-		return nil, trace.Wrap(err)
+	if isVAEAppAccessRequest {
+		if err := services.ValidateAccessRequest(req); err != nil {
+			return nil, trace.Wrap(err)
+		}
+		if err := a.validateVAEAppAccessRequestCreation(ctx, req, identity); err != nil {
+			return nil, trace.Wrap(err)
+		}
+	} else {
+		// Always perform variable expansion on creation.
+		expandOpts := services.WithExpandVars(true)
+		if err := services.ValidateAccessRequestForUser(ctx, a.clock, a, req, identity, expandOpts); err != nil {
+			return nil, trace.Wrap(err)
+		}
+		if err := a.validateRentARootAccessRequestCreation(ctx, req, identity); err != nil {
+			return nil, trace.Wrap(err)
+		}
 	}
 	if isRentARootAccessRequestCreation(req) {
 		// The validator may read a later clock value while deriving the pending
@@ -6245,15 +6392,17 @@ func (a *Server) CreateAccessRequestV2(ctx context.Context, req types.AccessRequ
 		req.SetExpiry(expiry)
 	}
 
-	// Look for user groups and associated applications to the request.
-	requestedResourceIDs, err := a.appendImplicitlyRequiredResources(ctx, req.GetRequestedResourceIDs())
-	if err != nil {
-		return nil, trace.Wrap(err, "adding additional implicitly required resources")
-	}
-	req.SetRequestedResourceIDs(requestedResourceIDs)
+	if !isVAEAppAccessRequest {
+		// Look for user groups and associated applications to the request.
+		requestedResourceIDs, err := a.appendImplicitlyRequiredResources(ctx, req.GetRequestedResourceIDs())
+		if err != nil {
+			return nil, trace.Wrap(err, "adding additional implicitly required resources")
+		}
+		req.SetRequestedResourceIDs(requestedResourceIDs)
 
-	if err := a.checkResourcesRequestable(ctx, requestedResourceIDs); err != nil {
-		return nil, trace.Wrap(err)
+		if err := a.checkResourcesRequestable(ctx, requestedResourceIDs); err != nil {
+			return nil, trace.Wrap(err)
+		}
 	}
 
 	// Fetch all Access Lists from the Cache, for use in generating Request promotions and validating long-term grouping
@@ -6301,7 +6450,15 @@ func (a *Server) CreateAccessRequestV2(ctx context.Context, req types.AccessRequ
 		"request_expiry", req.Expiry(),
 	)
 
-	if _, err := a.Services.CreateAccessRequestV2(ctx, req); err != nil {
+	if isVAEAppAccessRequest {
+		record, err := a.newVAEAccessHistoryRecord(ctx, req, identity.Username)
+		if err != nil {
+			return nil, trace.Wrap(err)
+		}
+		if _, err := a.Services.CreateVAEAccessGrantWithHistory(ctx, req, record); err != nil {
+			return nil, trace.Wrap(err)
+		}
+	} else if _, err := a.Services.CreateAccessRequestV2(ctx, req); err != nil {
 		return nil, trace.Wrap(err)
 	}
 
@@ -6323,15 +6480,22 @@ func (a *Server) CreateAccessRequestV2(ctx context.Context, req types.AccessRequ
 	if err != nil {
 		return nil, trace.Wrap(err)
 	}
+	resourceMetadata := apievents.ResourceMetadata{
+		Expires: req.GetAccessExpiry(),
+	}
+	// A VAE request is immediately approved on behalf of the VAE user. Keep
+	// that user in UserMetadata, while retaining the PM or super-admin who
+	// created the grant as the audit actor.
+	if isVAEAppAccessRequest {
+		resourceMetadata.UpdatedBy = authz.ClientUsername(ctx)
+	}
 	err = a.emitter.EmitAuditEvent(a.closeCtx, &apievents.AccessRequestCreate{
 		Metadata: apievents.Metadata{
 			Type: events.AccessRequestCreateEvent,
 			Code: events.AccessRequestCreateCode,
 		},
-		UserMetadata: authz.ClientUserMetadataWithUser(ctx, req.GetUser()),
-		ResourceMetadata: apievents.ResourceMetadata{
-			Expires: req.GetAccessExpiry(),
-		},
+		UserMetadata:               authz.ClientUserMetadataWithUser(ctx, req.GetUser()),
+		ResourceMetadata:           resourceMetadata,
 		Roles:                      req.GetRoles(),
 		RequestedResourceIDs:       apievents.ResourceIDs(req.GetRequestedResourceIDs()),
 		RequestedResourceAccessIDs: apievents.ToEventResourceAccessIDs(req.GetRequestedResourceAccessIDs()),
@@ -6423,6 +6587,117 @@ func (a *Server) CreateAccessRequestV2(ctx context.Context, req types.AccessRequ
 func isRentARootAccessRequestCreation(req types.AccessRequest) bool {
 	return modules.GetModules().BuildType() == modules.BuildOSS &&
 		teleport.IsRentARootAccessRequest(req.GetRoles(), req.GetSystemAnnotations())
+}
+
+func isVAEAppAccessRequestCreation(req types.AccessRequest) bool {
+	return teleport.IsVAEAppAccessRequest(req.GetRoles(), req.GetSystemAnnotations())
+}
+
+// validateVAEAppAccessRequestCreation accepts only a PM-created, immediately
+// approved request for one eligible local application. It replaces generic
+// requestability checks because PM intentionally has no broad resource access.
+func (a *Server) validateVAEAppAccessRequestCreation(ctx context.Context, req types.AccessRequest, identity tlsca.Identity) error {
+	if !req.GetState().IsApproved() || req.GetDryRun() || identity.Username == req.GetUser() || len(identity.ActiveRequests) != 0 {
+		return trace.AccessDenied("VAE application access request is not available")
+	}
+	if req.GetAssumeStartTime() != nil || strings.TrimSpace(req.GetRequestReason()) == "" {
+		return trace.AccessDenied("VAE application access request is not available")
+	}
+
+	caller, err := a.GetUser(ctx, identity.Username, false)
+	if err != nil || !isVAEAccessManager(caller.GetRoles()) {
+		return trace.AccessDenied("VAE application access request is not available")
+	}
+	target, err := a.GetUser(ctx, req.GetUser(), false)
+	if err != nil || !hasExactVAEBaseRole(target.GetRoles()) {
+		return trace.AccessDenied("VAE application access request is not available")
+	}
+
+	resources := req.GetAllRequestedResourceIDs()
+	if len(resources) != 1 || !isExactVAEAppResource(resources[0]) {
+		return trace.AccessDenied("VAE application access request is not available")
+	}
+	clusterName, err := a.GetClusterName(ctx)
+	if err != nil {
+		return trace.Wrap(err)
+	}
+	resource := resources[0].GetResourceID()
+	if resource.ClusterName != clusterName.GetClusterName() {
+		return trace.AccessDenied("VAE application access request is not available")
+	}
+	eligible, err := a.isEligibleVAEApplication(ctx, resource.Name)
+	if err != nil {
+		return trace.Wrap(err)
+	}
+	if !eligible {
+		return trace.AccessDenied("VAE application access request is not available")
+	}
+
+	// The Web API encodes a whole-minute duration in a private, exact workflow
+	// annotation. Calculate the absolute expiry from this Auth server's clock;
+	// a browser or proxy clock must not shorten or extend the grant.
+	ttlMinutes, validTTL := teleport.VAEAccessTTLMinutes(req.GetSystemAnnotations())
+	if !validTTL || !req.GetMaxDuration().IsZero() || identity.Expires.IsZero() {
+		return trace.AccessDenied("VAE application access request is not available")
+	}
+	expires := req.GetCreationTime().Add(time.Duration(ttlMinutes) * time.Minute)
+	now := req.GetCreationTime()
+	req.SetAssumeStartTime(now)
+	req.SetMaxDuration(expires)
+	req.SetAccessExpiry(expires)
+	req.SetSessionTLL(expires)
+	req.SetExpiry(expires)
+	return nil
+}
+
+func (a *Server) isEligibleVAEApplication(ctx context.Context, name string) (bool, error) {
+	for server, err := range a.RangeApplicationServersWithName(ctx, name) {
+		if err != nil {
+			return false, trace.Wrap(err)
+		}
+		labels := server.GetApp().GetAllLabels()
+		if labels["env"] == "plant" && labels["vs-id"] != "" {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func (a *Server) newVAEAccessHistoryRecord(ctx context.Context, req types.AccessRequest, grantedBy string) (types.VAEAccessHistoryRecord, error) {
+	if grantedBy == "" {
+		return types.VAEAccessHistoryRecord{}, trace.AccessDenied("VAE application access request is not available")
+	}
+	resource := req.GetAllRequestedResourceIDs()[0].GetResourceID()
+	displayName := resource.Name
+	for server, err := range a.RangeApplicationServersWithName(ctx, resource.Name) {
+		if err != nil {
+			return types.VAEAccessHistoryRecord{}, trace.Wrap(err)
+		}
+		labels := server.GetApp().GetAllLabels()
+		if labels["env"] == "plant" && labels["vs-id"] != "" && server.GetApp().GetDescription() != "" {
+			displayName = server.GetApp().GetDescription()
+			break
+		}
+	}
+	return types.VAEAccessHistoryRecord{
+		RequestID:              req.GetName(),
+		ClusterName:            resource.ClusterName,
+		Username:               req.GetUser(),
+		ApplicationName:        resource.Name,
+		ApplicationDisplayName: displayName,
+		GrantedBy:              grantedBy,
+		Reason:                 req.GetRequestReason(),
+		GrantedAt:              req.GetCreationTime(),
+		ExpiresAt:              req.GetAccessExpiry(),
+	}, nil
+}
+
+func hasExactVAEBaseRole(roles []string) bool {
+	return len(roles) == 1 && roles[0] == teleport.VAEBaseRole
+}
+
+func isVAEAccessManager(roles []string) bool {
+	return slices.Contains(roles, teleport.VAEManagerRole) || slices.Contains(roles, teleport.RentARootPermanentRootRole)
 }
 
 // validateRentARootAccessRequestCreation requires the requester to have

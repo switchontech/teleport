@@ -67,6 +67,7 @@ const (
 	AuthService_IsMFARequired_FullMethodName                       = "/proto.AuthService/IsMFARequired"
 	AuthService_GetAccessRequestsV2_FullMethodName                 = "/proto.AuthService/GetAccessRequestsV2"
 	AuthService_ListAccessRequests_FullMethodName                  = "/proto.AuthService/ListAccessRequests"
+	AuthService_ListVAEAccessHistory_FullMethodName                = "/proto.AuthService/ListVAEAccessHistory"
 	AuthService_CreateAccessRequestV2_FullMethodName               = "/proto.AuthService/CreateAccessRequestV2"
 	AuthService_DeleteAccessRequest_FullMethodName                 = "/proto.AuthService/DeleteAccessRequest"
 	AuthService_SetAccessRequestState_FullMethodName               = "/proto.AuthService/SetAccessRequestState"
@@ -388,6 +389,8 @@ type AuthServiceClient interface {
 	GetAccessRequestsV2(ctx context.Context, in *types.AccessRequestFilter, opts ...grpc.CallOption) (grpc.ServerStreamingClient[types.AccessRequestV3], error)
 	// ListAccessRequests gets access requests with pagination and sorting.
 	ListAccessRequests(ctx context.Context, in *ListAccessRequestsRequest, opts ...grpc.CallOption) (*ListAccessRequestsResponse, error)
+	// ListVAEAccessHistory gets completed VAE access grants.
+	ListVAEAccessHistory(ctx context.Context, in *ListVAEAccessHistoryRequest, opts ...grpc.CallOption) (*ListVAEAccessHistoryResponse, error)
 	// CreateAccessRequestV2 creates a new access request.
 	CreateAccessRequestV2(ctx context.Context, in *types.AccessRequestV3, opts ...grpc.CallOption) (*types.AccessRequestV3, error)
 	// DeleteAccessRequest deletes an access request.
@@ -1428,6 +1431,16 @@ func (c *authServiceClient) ListAccessRequests(ctx context.Context, in *ListAcce
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(ListAccessRequestsResponse)
 	err := c.cc.Invoke(ctx, AuthService_ListAccessRequests_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *authServiceClient) ListVAEAccessHistory(ctx context.Context, in *ListVAEAccessHistoryRequest, opts ...grpc.CallOption) (*ListVAEAccessHistoryResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ListVAEAccessHistoryResponse)
+	err := c.cc.Invoke(ctx, AuthService_ListVAEAccessHistory_FullMethodName, in, out, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -4060,6 +4073,8 @@ type AuthServiceServer interface {
 	GetAccessRequestsV2(*types.AccessRequestFilter, grpc.ServerStreamingServer[types.AccessRequestV3]) error
 	// ListAccessRequests gets access requests with pagination and sorting.
 	ListAccessRequests(context.Context, *ListAccessRequestsRequest) (*ListAccessRequestsResponse, error)
+	// ListVAEAccessHistory gets completed VAE access grants.
+	ListVAEAccessHistory(context.Context, *ListVAEAccessHistoryRequest) (*ListVAEAccessHistoryResponse, error)
 	// CreateAccessRequestV2 creates a new access request.
 	CreateAccessRequestV2(context.Context, *types.AccessRequestV3) (*types.AccessRequestV3, error)
 	// DeleteAccessRequest deletes an access request.
@@ -4829,6 +4844,9 @@ func (UnimplementedAuthServiceServer) GetAccessRequestsV2(*types.AccessRequestFi
 }
 func (UnimplementedAuthServiceServer) ListAccessRequests(context.Context, *ListAccessRequestsRequest) (*ListAccessRequestsResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method ListAccessRequests not implemented")
+}
+func (UnimplementedAuthServiceServer) ListVAEAccessHistory(context.Context, *ListVAEAccessHistoryRequest) (*ListVAEAccessHistoryResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method ListVAEAccessHistory not implemented")
 }
 func (UnimplementedAuthServiceServer) CreateAccessRequestV2(context.Context, *types.AccessRequestV3) (*types.AccessRequestV3, error) {
 	return nil, status.Error(codes.Unimplemented, "method CreateAccessRequestV2 not implemented")
@@ -6063,6 +6081,24 @@ func _AuthService_ListAccessRequests_Handler(srv interface{}, ctx context.Contex
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
 		return srv.(AuthServiceServer).ListAccessRequests(ctx, req.(*ListAccessRequestsRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _AuthService_ListVAEAccessHistory_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ListVAEAccessHistoryRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(AuthServiceServer).ListVAEAccessHistory(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: AuthService_ListVAEAccessHistory_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(AuthServiceServer).ListVAEAccessHistory(ctx, req.(*ListVAEAccessHistoryRequest))
 	}
 	return interceptor(ctx, in, info, handler)
 }
@@ -10514,6 +10550,10 @@ var AuthService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "ListAccessRequests",
 			Handler:    _AuthService_ListAccessRequests_Handler,
+		},
+		{
+			MethodName: "ListVAEAccessHistory",
+			Handler:    _AuthService_ListVAEAccessHistory_Handler,
 		},
 		{
 			MethodName: "CreateAccessRequestV2",

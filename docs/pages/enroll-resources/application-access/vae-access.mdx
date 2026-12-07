@@ -1,0 +1,134 @@
+---
+title: VAE Temporary Remote Desktop Access
+sidebar_label: VAE remote desktop access
+sidebar_position: 9
+description: Operate the deployment-specific workflow for temporary access to one Linux noVNC application.
+tags:
+  - application-access
+  - access-requests
+  - privileged-access
+---
+
+This deployment-specific, server-side workflow grants a user with only the
+`vae` role temporary access to exactly one Linux noVNC application. It is
+Teleport Application Access, not SSH or node access. It is available only in
+this repository's source-built OSS image.
+
+## Deployment prerequisites
+
+Apply the server roles after deploying the server changes:
+
+```bash
+bash deploy/server/apply-roles.sh
+```
+
+Assign a VAE user exactly the permanent `vae` role. Assign a manager the
+permanent `pm` role; `super-admin` may also operate the workflow. Do not assign
+`vae-app-access` to any user: it is an internal temporary role that the server
+will issue only for one valid grant. A VAE user must not receive any additional
+permanent resource-access role.
+
+An eligible remote-desktop application must be registered in the root cluster
+with both labels below. The application name and `vs-id` are expected to be
+unique in this deployment.
+
+```yaml
+metadata:
+  labels:
+    env: plant
+    vs-id: unique-linux-vs-id
+```
+
+The noVNC/websockify endpoint remains private to the application service. Keep
+the upstream VNC/noVNC listener loopback-only; Teleport is the externally
+reachable application proxy. This workflow does not modify VS, x11vnc,
+websockify, noVNC, or `deploy/vs/setup.sh`.
+
+## Grant and activate access
+
+1. A PM or super-admin opens **Zero Trust Access > VAE Access**.
+2. Select the eligible VAE user and one server-returned plant application.
+3. Set a duration from **5 minutes through 3 hours** and enter a reason.
+4. Complete the admin-action MFA challenge to grant access.
+
+The server, not the browser, resolves the user, application labels, temporary
+role, resource ID, cluster, and expiry. The selected duration starts when Auth
+creates the grant, independently of the manager's session expiry, PM or VAE
+logout, and VS downtime. The countdown does not pause, restart, or extend when
+someone logs out or the VS goes offline. A returning VAE can reactivate the same
+unexpired grant; an offline VS must return before it can be connected to.
+Explicit revocation still ends access early. A VAE user can
+have only one pending or approved grant at a time; a second application grant
+is rejected until the current grant is revoked or expires.
+
+Before activation, the VAE user has no resource access. Only when an approved
+grant exists, an **Activate remote desktop** card appears on the shared
+Resources page. Activation renews the web session with the exact request ID and
+clears kind, search, advanced-query, status, and pinned-only filters and refreshes
+All Resources. This also works when starting on a Servers-only view. The granted
+noVNC application then appears in both All
+Resources and the Applications-filtered view. The renewed TLS application
+certificate contains only that application resource ID: nodes, SSH, databases,
+Kubernetes, desktops, and other applications remain unavailable. Manually
+entering another application's URL is denied by the server.
+
+Manager grant rows are derived from the stored request resource ID. A live
+application lookup supplies only optional display metadata, so an offline or
+relabelled VS remains visible and revocable until its grant expires.
+
+## Revoke, expire, and investigate
+
+Use **VAE Access > Revoke** as a PM or super-admin and complete MFA. Revocation
+first creates an access-request lock, then denies the grant, then deletes the
+application sessions tied to that exact grant. Sessions for a replacement grant
+are preserved, even if it is activated while cleanup is running. Lock watchers terminate a live noVNC
+connection and prevent reconnection using its old certificate. Natural expiry
+also disconnects the session because the temporary role enables
+`disconnect_expired_cert`.
+
+Auth retries incomplete revocation cleanup every 30 seconds and on startup,
+using the persisted request lock. A PM does not need to retry session cleanup.
+Recovery deletes only sessions tied to the revoked grant and retains the lock
+until its expiry; sessions belonging to a replacement grant are preserved.
+
+Known recovery limitation: the activated browser identity also carries the
+request lock target. After revocation its automatic switchback request can be
+denied, leaving an access-denied/Internal Error page. A fresh sign-in restores
+the base VAE session with no resource access; it does not restore the revoked
+grant. Do not remove the lock as a workaround. Seamless base-session recovery
+is tracked in the implementation plan.
+
+If a desktop remains connected after revocation, treat it as an incident:
+
+1. Confirm the grant is denied and the `vae-app-access-<request-id>` lock is
+   present.
+2. Check application-session deletion and lock-watcher health on the Auth,
+   Proxy, and application-service path.
+3. Do not remove the lock to restore access. Issue a new, separately approved
+   grant only after the incident is understood.
+
+Existing Teleport audit records are the source of truth. Access-request create
+and update events record the actor, VAE target, requested application resource,
+reason, TTL-derived expiry, and denial. Application-session events carry the
+active request ID. Do not put VNC contents, web-session cookies, certificates,
+or credentials in reasons, labels, ticket text, or external logs.
+
+noVNC shares the active physical Linux desktop. Treat this as a privacy and
+operational risk: authorize the correct application/VS, ensure the local user
+is aware of the remote session, and use the shortest practical TTL.
+
+## Roll back safely
+
+1. Revoke every active VAE grant first; verify the denial events, locks, and
+   application-session deletion.
+2. Remove `pm` and `vae` role assignments from users who no longer need this
+   workflow. Never leave `vae-app-access` assigned statically.
+3. Deploy the previous server image/code and reapply the remaining desired
+   server roles. Delete the three VAE role resources only after no active
+   VAE-issued certificate can remain.
+4. Leave VS configuration untouched. Do not rerun a VS installer or expose the
+   noVNC/VNC upstream while rolling back.
+
+The workflow is local/root-cluster only. Leaf-cluster grants, malformed grants,
+expired grants, unauthorized managers, client-supplied expiry or resource data,
+and non-eligible applications fail closed.

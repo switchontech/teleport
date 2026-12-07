@@ -3240,6 +3240,19 @@ func (a *ServerWithRoles) ListAccessRequests(ctx context.Context, req *proto.Lis
 		return a.authServer.ListAccessRequests(ctx, req)
 	}
 
+	// PM intentionally has no generic access-request read/list permission. It
+	// may see only fully valid VAE application grants so the guarded web
+	// workflow can list and revoke them. Match before records leave Auth; do
+	// not rely on the web handler to hide unrelated access requests.
+	if isVAEAccessManager(a.context.User.GetRoles()) && len(a.context.Identity.GetIdentity().ActiveRequests) == 0 {
+		return a.authServer.ListMatchingAccessRequests(ctx, req, func(accessRequest *types.AccessRequestV3) bool {
+			if !teleport.IsVAEAppAccessRequest(accessRequest.GetRoles(), accessRequest.GetSystemAnnotations()) {
+				return false
+			}
+			return a.authServer.validateVAEAppAccessGrantForManager(ctx, accessRequest) == nil
+		})
+	}
+
 	// user does not have read/list permissions and is not specifically requesting only
 	// their own requests.  we therefore subselect the filter results to show only those requests
 	// that the user *is* allowed to see (specifically, their own requests + requests that they
@@ -3291,16 +3304,43 @@ func (a *ServerWithRoles) ListAccessRequests(ctx context.Context, req *proto.Lis
 	return rsp, trace.Wrap(err)
 }
 
+// ListVAEAccessHistory returns completed VAE grants for the local cluster.
+// This deliberately uses the VAE workflow capability instead of generic audit
+// or access-request permissions.
+func (a *ServerWithRoles) ListVAEAccessHistory(ctx context.Context, query types.VAEAccessHistoryQuery) (*types.VAEAccessHistoryPage, error) {
+	if !isVAEAccessManager(a.context.User.GetRoles()) || len(a.context.Identity.GetIdentity().ActiveRequests) != 0 {
+		return nil, trace.AccessDenied("VAE application access is not available")
+	}
+	clusterName, err := a.authServer.GetClusterName(ctx)
+	if err != nil {
+		return nil, trace.Wrap(err)
+	}
+	if query.ClusterName != clusterName.GetClusterName() {
+		return nil, trace.NotFound("VAE access history is not available")
+	}
+	return a.authServer.Services.ListVAEAccessHistory(ctx, query)
+}
+
 func (a *ServerWithRoles) CreateAccessRequestV2(ctx context.Context, req types.AccessRequest) (types.AccessRequest, error) {
+	isVAEGrant := isVAEAppAccessRequestCreation(req) && !authz.IsCurrentUser(a.context, req.GetUser())
+	canManageVAEGrant := isVAEGrant && isVAEAccessManager(a.context.User.GetRoles()) && len(a.context.Identity.GetIdentity().ActiveRequests) == 0
+
 	if err := a.authorizeAction(types.KindAccessRequest, types.VerbCreate); err != nil {
 		// An exception is made to allow users to create *pending* access requests
 		// for themselves unless the create verb was explicitly denied.
-		if services.IsAccessExplicitlyDenied(err) || !req.GetState().IsPending() || a.currentUserAction(req.GetUser()) != nil {
+		if services.IsAccessExplicitlyDenied(err) || (!req.GetState().IsPending() && !canManageVAEGrant) || (a.currentUserAction(req.GetUser()) != nil && !canManageVAEGrant) {
 			return nil, trace.Wrap(err)
 		}
 	}
 
-	if !req.GetState().IsPending() {
+	if isVAEGrant {
+		if !canManageVAEGrant {
+			return nil, trace.AccessDenied("VAE application access request is not available")
+		}
+		if err := a.context.AuthorizeAdminAction(); err != nil {
+			return nil, trace.Wrap(err)
+		}
+	} else if !req.GetState().IsPending() {
 		if authz.IsCurrentUser(a.context, req.GetUser()) {
 			return nil, trace.AccessDenied("cannot create access request for self in non-pending state")
 		}
@@ -3330,53 +3370,96 @@ func (a *ServerWithRoles) CreateAccessRequestV2(ctx context.Context, req types.A
 }
 
 func (a *ServerWithRoles) SetAccessRequestState(ctx context.Context, params types.AccessRequestUpdate) error {
-	if err := a.authorizeAction(types.KindAccessRequest, types.VerbUpdate); err != nil {
-		return trace.Wrap(err)
-	}
-
 	if len(a.context.Identity.GetIdentity().ActiveRequests) != 0 {
 		return trace.AccessDenied("cannot directly update the state of an access request while using an access request")
-	}
-
-	if err := a.context.AuthorizeAdminAction(); err != nil {
-		return trace.Wrap(err)
 	}
 
 	if params.State.IsPromoted() {
 		return trace.BadParameter("state promoted can be only set when promoting to access list")
 	}
 
-	// load the request to verify additional access-control limits
-	reqs, err := a.GetAccessRequests(ctx, types.AccessRequestFilter{
-		ID: params.RequestID,
-	})
-	if err != nil {
+	var request types.AccessRequest
+	if err := a.authorizeAction(types.KindAccessRequest, types.VerbUpdate); err != nil {
+		if services.IsAccessExplicitlyDenied(err) {
+			return trace.Wrap(err)
+		}
+		// PM has no generic access-request update permission. It may only deny
+		// an active exact VAE grant for another user, and only with the
+		// admin-action MFA check below.
+		reqs, getErr := a.authServer.GetAccessRequests(ctx, types.AccessRequestFilter{ID: params.RequestID})
+		validVAEGrant := getErr == nil && len(reqs) == 1 &&
+			teleport.IsVAEAppAccessRequest(reqs[0].GetRoles(), reqs[0].GetSystemAnnotations()) &&
+			a.authServer.validateVAEAppAccessGrantForManager(ctx, reqs[0]) == nil
+		if getErr != nil || len(reqs) != 1 ||
+			!params.State.IsDenied() ||
+			!validVAEGrant ||
+			!(reqs[0].GetState().IsPending() || reqs[0].GetState().IsApproved()) ||
+			authz.IsCurrentUser(a.context, reqs[0].GetUser()) ||
+			!isVAEAccessManager(a.context.User.GetRoles()) {
+			return trace.Wrap(err)
+		}
+		request = reqs[0]
+	}
+
+	if err := a.context.AuthorizeAdminAction(); err != nil {
 		return trace.Wrap(err)
 	}
 
-	if len(reqs) < 1 {
-		return trace.NotFound("cannot set state of access request %q (not found)", params.RequestID)
-	}
-
-	if authz.IsCurrentUser(a.context, reqs[0].GetUser()) {
-		return trace.AccessDenied("directly updating the state of your own access requests is not permitted")
-	}
-
-	if params.State.IsDenied() &&
-		teleport.IsRentARootAccessRequest(reqs[0].GetRoles(), reqs[0].GetSystemAnnotations()) &&
-		(reqs[0].GetState().IsPending() || reqs[0].GetState().IsApproved()) {
-		expires := rentARootRevocationExpiry(reqs[0])
-		lock, err := types.NewLock("rent-a-root-"+params.RequestID, types.LockSpecV2{
-			Target:  types.LockTarget{AccessRequest: params.RequestID},
-			Message: "Temporary root SSH access was revoked.",
-			Expires: &expires,
+	// load the request to verify additional access-control limits
+	if request == nil {
+		reqs, err := a.GetAccessRequests(ctx, types.AccessRequestFilter{
+			ID: params.RequestID,
 		})
 		if err != nil {
 			return trace.Wrap(err)
 		}
-		lock.SetExpiry(expires)
-		if err := a.authServer.UpsertLock(ctx, lock); err != nil {
-			return trace.Wrap(err)
+
+		if len(reqs) < 1 {
+			return trace.NotFound("cannot set state of access request %q (not found)", params.RequestID)
+		}
+		request = reqs[0]
+	}
+
+	if authz.IsCurrentUser(a.context, request.GetUser()) {
+		return trace.AccessDenied("directly updating the state of your own access requests is not permitted")
+	}
+
+	if params.State.IsDenied() &&
+		(request.GetState().IsPending() || request.GetState().IsApproved()) {
+		if teleport.IsVAEAppAccessRequest(request.GetRoles(), request.GetSystemAnnotations()) {
+			if err := a.authServer.Services.RevokeVAEAccessGrantWithHistory(ctx, params.RequestID, a.context.User.GetName()); err != nil {
+				return trace.Wrap(err)
+			}
+			return a.authServer.SetAccessRequestState(ctx, params)
+		}
+		var (
+			name    string
+			message string
+			expires time.Time
+		)
+		switch {
+		case teleport.IsRentARootAccessRequest(request.GetRoles(), request.GetSystemAnnotations()):
+			name = "rent-a-root-" + params.RequestID
+			message = "Temporary root SSH access was revoked."
+			expires = rentARootRevocationExpiry(request)
+		case teleport.IsVAEAppAccessRequest(request.GetRoles(), request.GetSystemAnnotations()):
+			name = "vae-app-access-" + params.RequestID
+			message = "Temporary application access was revoked."
+			expires = vaeAppRevocationExpiry(request)
+		}
+		if name != "" {
+			lock, err := types.NewLock(name, types.LockSpecV2{
+				Target:  types.LockTarget{AccessRequest: params.RequestID},
+				Message: message,
+				Expires: &expires,
+			})
+			if err != nil {
+				return trace.Wrap(err)
+			}
+			lock.SetExpiry(expires)
+			if err := a.authServer.UpsertLock(ctx, lock); err != nil {
+				return trace.Wrap(err)
+			}
 		}
 	}
 
@@ -3386,6 +3469,15 @@ func (a *ServerWithRoles) SetAccessRequestState(ctx context.Context, params type
 func rentARootRevocationExpiry(req types.AccessRequest) time.Time {
 	expires := req.GetAccessExpiry().UTC()
 	latestCertificateExpiry := req.GetCreationTime().UTC().Add(teleport.RentARootPendingDuration + teleport.RentARootAccessDuration)
+	if latestCertificateExpiry.After(expires) {
+		return latestCertificateExpiry
+	}
+	return expires
+}
+
+func vaeAppRevocationExpiry(req types.AccessRequest) time.Time {
+	expires := req.GetAccessExpiry().UTC()
+	latestCertificateExpiry := req.GetCreationTime().UTC().Add(teleport.VAEAccessMaxDuration)
 	if latestCertificateExpiry.After(expires) {
 		return latestCertificateExpiry
 	}
@@ -5480,12 +5572,26 @@ func checkRoleFeatureSupport(role types.Role) error {
 		return trace.AccessDenied(
 			"role field allow.review_requests is only available in enterprise subscriptions")
 	case modules.GetModules().BuildType() != modules.BuildEnterprise && len(allowReq.SearchAsRoles) != 0 &&
-		!(modules.GetModules().BuildType() == modules.BuildOSS && services.IsRentARootAccessRequestConditions(allowReq)):
+		!(modules.GetModules().BuildType() == modules.BuildOSS && (services.IsRentARootAccessRequestConditions(allowReq) || isVAEAppAccessRequestConditions(allowReq))):
 		return trace.AccessDenied(
 			"role field allow.search_as_roles is only available in enterprise subscriptions")
 	default:
 		return nil
 	}
+}
+
+func isVAEAppAccessRequestConditions(conditions types.AccessRequestConditions) bool {
+	return len(conditions.SearchAsRoles) == 1 && conditions.SearchAsRoles[0] == teleport.VAEAppAccessRequestRole &&
+		len(conditions.Annotations) == 1 &&
+		len(conditions.Annotations[teleport.VAEAccessWorkflowAnnotationKey]) == 1 &&
+		conditions.Annotations[teleport.VAEAccessWorkflowAnnotationKey][0] == teleport.VAEAccessWorkflowAnnotationValue &&
+		len(conditions.Roles) == 0 &&
+		len(conditions.ClaimsToRoles) == 0 &&
+		len(conditions.Thresholds) == 0 &&
+		len(conditions.SuggestedReviewers) == 0 &&
+		len(conditions.KubernetesResources) == 0 &&
+		conditions.MaxDuration.Duration() == teleport.VAEAccessMaxDuration &&
+		conditions.Reason != nil && conditions.Reason.Mode.Required()
 }
 
 // GetRole returns role by name

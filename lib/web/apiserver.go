@@ -956,6 +956,12 @@ func (h *Handler) bindDefaultEndpoints() {
 
 	// web context
 	h.GET("/webapi/sites/:site/context", h.WithClusterAuth(h.getUserContext))
+	h.GET("/webapi/sites/:site/vae-access/catalog", h.WithClusterAuth(h.getVAEAccessCatalog))
+	h.GET("/webapi/sites/:site/vae-access/grants", h.WithClusterAuth(h.listVAEAccessGrants))
+	h.GET("/webapi/sites/:site/vae-access/history", h.WithClusterAuth(h.listVAEAccessHistory))
+	h.POST("/webapi/sites/:site/vae-access/grants", h.WithClusterAuth(h.createVAEAccessGrant))
+	h.POST("/webapi/sites/:site/vae-access/grants/:id/revoke", h.WithClusterAuth(h.revokeVAEAccessGrant))
+	h.GET("/webapi/sites/:site/vae-access/mine", h.WithClusterAuth(h.getMyVAEAccessGrant))
 	if modules.GetModules().BuildType() == modules.BuildOSS {
 		h.POST("/webapi/sites/:site/rent-a-root/requests", h.WithClusterAuth(h.createRentARootRequest))
 		h.GET("/webapi/sites/:site/rent-a-root/requests/mine", h.WithClusterAuth(h.listMyRentARootRequests))
@@ -1365,6 +1371,10 @@ func (h *Handler) getUserContext(w http.ResponseWriter, r *http.Request, p httpr
 	if err != nil {
 		return nil, trace.Wrap(err)
 	}
+	staticRoles, err := services.FetchRolesForUser(user, clt)
+	if err != nil {
+		return nil, trace.Wrap(err)
+	}
 
 	// The following section is similar to
 	// https://github.com/gravitational/teleport/blob/ea810d30d99f26e58a190edc5facfbe0c09ea5e5/lib/srv/desktop/windows_server.go#L757-L769
@@ -1383,6 +1393,8 @@ func (h *Handler) getUserContext(w http.ResponseWriter, r *http.Request, p httpr
 	if err != nil {
 		return nil, trace.Wrap(err)
 	}
+	userContext.CanManageVAEAccess = ui.CanManageVAEAccess(staticRoles)
+	userContext.CanActivateVAEAccess = ui.CanActivateVAEAccess(staticRoles)
 
 	res, err := clt.GetAccessCapabilities(r.Context(), types.AccessCapabilitiesRequest{
 		RequestableRoles:   true,
@@ -1412,10 +1424,6 @@ func (h *Handler) getUserContext(w http.ResponseWriter, r *http.Request, p httpr
 		canUseRootWithoutRequest := false
 		userContext.CanRequestRootAccess = &canRequestRootAccess
 		userContext.CanUseRootWithoutRequest = &canUseRootWithoutRequest
-		staticRoles, err := services.FetchRolesForUser(user, clt)
-		if err != nil {
-			return nil, trace.Wrap(err)
-		}
 		canUseRootWithoutRequest = ui.CanUseRootWithoutRequest(staticRoles)
 		if c.cfg.Session.GetConsumedAccessRequestID() == "" {
 			identity, err := c.GetIdentity()

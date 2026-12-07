@@ -175,6 +175,34 @@ tells you to edit it. Edit `.env` (reference below), re-run.
 Deliberately **no** per-VS custom roles and **no** per-user trait-based
 logins — both were tried and rejected as unmaintainable at scale.
 
+## VAE: temporary noVNC application access
+
+The VAE workflow gives a user with only the `vae` role temporary access to one
+eligible Linux noVNC application. A `pm` or `super-admin` chooses the exact VAE
+user, application, 5-minute to 3-hour TTL, and mandatory reason in **Zero
+Trust Access > VAE Access**; grant and revoke require admin-action MFA. The
+browser supplies none of the authority-bearing data. The server derives the
+root-cluster application, verifies `env: plant` and a non-empty `vs-id`, and
+places only its exact resource ID in the short-lived TLS application
+certificate. Therefore the VAE user cannot list or open nodes, SSH, or another
+application, including through a manually entered URL.
+
+Apply `roles/vae.yaml`, `roles/pm.yaml`, and `roles/vae-app-access.yaml` with
+`bash deploy/server/apply-roles.sh`. Assign `vae` only to VAE users and `pm`
+only to workflow managers; never assign internal `vae-app-access` statically.
+A VAE user may have one pending or approved grant only. On revocation the
+server creates an access-request lock before denying the grant and deleting the
+user's application sessions; lock watchers disconnect a live noVNC connection.
+Natural expiry also disconnects it. Existing access-request and application
+session audit events carry the manager, VAE target, application, reason,
+expiry, and active request ID without logging certificates, cookies, or VNC
+contents.
+
+This is server-only: retain loopback-only noVNC/VNC upstream listeners and do
+not change or rerun anything under `deploy/vs/`. For the complete PM workflow,
+incident response, security constraints, and safe rollback sequence, see the
+[VAE temporary remote desktop access guide](../../docs/pages/enroll-resources/application-access/vae-access.mdx).
+
 ## Rent-a-Root: temporary root SSH
 
 Rent-a-Root is a source-build-only, one-node-at-a-time emergency access

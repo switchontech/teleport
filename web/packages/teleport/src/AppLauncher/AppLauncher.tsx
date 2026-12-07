@@ -16,7 +16,7 @@
  * along with this program.  If not, see <http://www.gnu.org/licenses/>.
  */
 
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useContext, useEffect, useState } from 'react';
 import { useLocation, useParams } from 'react-router';
 
 import { Flex, Indicator } from 'design';
@@ -24,11 +24,18 @@ import { AccessDenied } from 'design/CardError';
 import useAttempt from 'shared/hooks/useAttemptNext';
 
 import AuthnDialog from 'teleport/components/AuthnDialog';
-import { CreateAppSessionParams, UrlLauncherParams } from 'teleport/config';
+import cfg, {
+  CreateAppSessionParams,
+  UrlLauncherParams,
+} from 'teleport/config';
 import { useMfa } from 'teleport/lib/useMfa';
+import { ApiError } from 'teleport/services/api/parseError';
 import service from 'teleport/services/apps';
 import { MfaChallengeScope } from 'teleport/services/auth/auth';
 import { storageService } from 'teleport/services/storageService';
+import vaeAccessService from 'teleport/services/vaeAccess/vaeAccess';
+import websession from 'teleport/services/websession';
+import { ReactContext } from 'teleport/TeleportContextProvider';
 
 export function AppLauncher({
   windowLocation = window.location,
@@ -37,6 +44,7 @@ export function AppLauncher({
   windowLocation?: Pick<Location, 'replace'>;
 }) {
   const { attempt, setAttempt } = useAttempt('processing');
+  const ctx = useContext(ReactContext);
 
   const pathParams = useParams<UrlLauncherParams>();
   const { pathname, search, hash: urlHash } = useLocation();
@@ -183,6 +191,32 @@ export function AppLauncher({
       // logic to finish the auth exchange.
       windowLocation.replace(url.toString());
     } catch (err) {
+      const activeRequestId = ctx?.storeUser.getAccessRequestId();
+      if (
+        err instanceof ApiError &&
+        err.response.status === 403 &&
+        ctx?.storeUser.state?.canActivateVAEAccess &&
+        activeRequestId
+      ) {
+        try {
+          const grant = await vaeAccessService.fetchMine(
+            pathParams.clusterId || cfg.proxyCluster
+          );
+          if (!grant || grant.id !== activeRequestId) {
+            websession.logout();
+            return;
+          }
+        } catch (grantError) {
+          if (
+            grantError instanceof ApiError &&
+            grantError.response.status === 403
+          ) {
+            websession.logout();
+            return;
+          }
+        }
+      }
+
       let statusText = 'Something went wrong';
 
       if (err instanceof TypeError) {

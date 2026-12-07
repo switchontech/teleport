@@ -1513,6 +1513,8 @@ type ClientI interface {
 	services.Access
 	services.DynamicAccess
 	services.DynamicAccessOracle
+	// ListVAEAccessHistory gets completed VAE grant snapshots.
+	ListVAEAccessHistory(ctx context.Context, query types.VAEAccessHistoryQuery) (*types.VAEAccessHistoryPage, error)
 	services.Restrictions
 	services.Applications
 	services.Databases

@@ -393,6 +393,8 @@ Commit: `docs(access): document rent-a-root lifecycle`
 
 ## Acceptance Checklist
 
+- [ ] Preserve the original Teleport login after temporary root expiry or denial, restoring only current permanent permissions without extending the original login deadline. Keep elevated SSH/SCP/SFTP disconnection and reconnect denial enforced. Implement and verify alongside the shared VAE/base-session recovery follow-up in [the VAE implementation plan](2026-12-02-vae-application-access.md#review-follow-ups-2026-12-03), including sleeping tabs, reload, expired original logins, and user/account/role locks. Added 2026-12-04; not implemented.
+
 - [ ] The regular user never sees `rent-a-root`, only “Root SSH access.”
 - [ ] The request is for one selected SSH node and cannot be widened by editing the request body.
 - [ ] Only a super admin sees **Zero Trust Access → Requests** and can review after MFA.

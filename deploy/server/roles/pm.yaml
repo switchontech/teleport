@@ -1,0 +1,6 @@
+kind: role
+version: v7
+metadata:
+  name: pm
+  description: Permanent marker role for managers of guarded VAE application access.
+spec: {}

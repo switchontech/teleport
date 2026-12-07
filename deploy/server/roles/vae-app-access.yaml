@@ -1,0 +1,15 @@
+kind: role
+version: v7
+metadata:
+  name: vae-app-access
+  description: Temporary application access issued only by the guarded VAE workflow.
+spec:
+  allow:
+    app_labels:
+      env: plant
+    rules:
+      - resources: [app_server]
+        verbs: [list, read]
+  options:
+    max_session_ttl: 3h
+    disconnect_expired_cert: true
