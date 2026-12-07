@@ -116,6 +116,43 @@ test('prevents duplicate submission while a request is in flight', async () => {
   await act(async () => resolve(request()));
 });
 
+test('shows the saved request when its create response fails', async () => {
+  const user = userEvent.setup();
+  jest
+    .mocked(rentARootService.createRequest)
+    .mockRejectedValue(new Error('response lost'));
+  jest
+    .mocked(rentARootService.fetchMyRequests)
+    .mockResolvedValueOnce([])
+    .mockResolvedValue([request()]);
+
+  renderDialog();
+  await act(async () => {});
+  await user.type(screen.getByLabelText(/Reason/), 'Repair incident');
+  await user.click(screen.getByRole('button', { name: 'Request root access' }));
+
+  expect(await screen.findByText(/Request pending/)).toBeInTheDocument();
+  expect(
+    screen.queryByText(/Unable to request root access/)
+  ).not.toBeInTheDocument();
+});
+
+test('shows an error when create fails and no request was saved', async () => {
+  const user = userEvent.setup();
+  jest
+    .mocked(rentARootService.createRequest)
+    .mockRejectedValue(new Error('rejected'));
+
+  renderDialog();
+  await act(async () => {});
+  await user.type(screen.getByLabelText(/Reason/), 'Repair incident');
+  await user.click(screen.getByRole('button', { name: 'Request root access' }));
+
+  expect(
+    await screen.findByText(/Unable to request root access/)
+  ).toBeInTheDocument();
+});
+
 test.each([
   ['PENDING', 'Request pending'],
   ['APPROVED', 'Activate root access'],

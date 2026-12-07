@@ -142,10 +142,24 @@ export function RequestRootDialog({
     submitting.current = true;
     runAction(async () => {
       try {
-        const request = await rentARootService.createRequest(clusterId, {
-          nodeId: node.id,
-          reason: trimmedReason,
-        });
+        let request: RentARootRequest;
+        try {
+          request = await rentARootService.createRequest(clusterId, {
+            nodeId: node.id,
+            reason: trimmedReason,
+          });
+        } catch (error) {
+          // The server may have saved the request before the response failed.
+          const current = await rentARootService.fetchMyRequests(clusterId);
+          const existing = getRequestForNode(current, node.id);
+          if (
+            !existing ||
+            !['PENDING', 'APPROVED'].includes(getRequestStatus(existing) || '')
+          ) {
+            throw error;
+          }
+          request = existing;
+        }
         if (mounted.current) {
           setRequests(requests => [
             request,
