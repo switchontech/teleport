@@ -18,7 +18,7 @@ updates:
       - dependency-name: github.com/redis/go-redis/v9
       - dependency-name: github.com/vulcand/predicate
       - dependency-name: github.com/hinshun/vt10x
-    open-pull-requests-limit: 20
+    open-pull-requests-limit: 0 # version-update PRs disabled
     groups:
       go:
         update-types:
@@ -36,7 +36,7 @@ updates:
       cronjob: '0 9 1 6,12 *' # On December 1 and June 1 at 9am UTC
     cooldown:
       default-days: 2
-    open-pull-requests-limit: 20
+    open-pull-requests-limit: 0 # version-update PRs disabled
     groups:
       go:
         update-types:
@@ -57,7 +57,7 @@ updates:
     ignore:
       # Forked/replaced dependencies
       - dependency-name: github.com/alecthomas/kingpin/v2
-    open-pull-requests-limit: 20
+    open-pull-requests-limit: 0 # version-update PRs disabled
     groups:
       go:
         update-types:
@@ -75,7 +75,7 @@ updates:
       cronjob: '0 9 1 6,12 *' # On December 1 and June 1 at 9am UTC
     cooldown:
       default-days: 2
-    open-pull-requests-limit: 20
+    open-pull-requests-limit: 0 # version-update PRs disabled
     groups:
       go:
         update-types:
@@ -96,7 +96,7 @@ updates:
     ignore:
       # Forked/replaced dependencies
       - dependency-name: github.com/alecthomas/kingpin/v2
-    open-pull-requests-limit: 20
+    open-pull-requests-limit: 0 # version-update PRs disabled
     groups:
       go:
         update-types:
@@ -119,7 +119,7 @@ updates:
       - dependency-name: github.com/hashicorp/terraform-plugin-framework
       - dependency-name: github.com/hashicorp/terraform-plugin-go
       - dependency-name: github.com/hashicorp/terraform-plugin-sdk/v2
-    open-pull-requests-limit: 20
+    open-pull-requests-limit: 0 # version-update PRs disabled
     groups:
       go:
         update-types:
@@ -137,7 +137,7 @@ updates:
       cronjob: '0 9 1 6,12 *' # On December 1 and June 1 at 9am UTC
     cooldown:
       default-days: 2
-    open-pull-requests-limit: 20
+    open-pull-requests-limit: 0 # version-update PRs disabled
     groups:
       go:
         update-types:
@@ -155,7 +155,7 @@ updates:
       cronjob: '0 9 1 6,12 *' # On December 1 and June 1 at 9am UTC
     cooldown:
       default-days: 2
-    open-pull-requests-limit: 20
+    open-pull-requests-limit: 0 # version-update PRs disabled
     groups:
       go:
         update-types:
@@ -175,7 +175,7 @@ updates:
       interval: monthly
     cooldown:
       default-days: 2
-    open-pull-requests-limit: 3
+    open-pull-requests-limit: 0 # version-update PRs disabled
     groups:
       go:
         update-types:
@@ -194,7 +194,7 @@ updates:
       interval: monthly
     cooldown:
       default-days: 2
-    open-pull-requests-limit: 3
+    open-pull-requests-limit: 0 # version-update PRs disabled
     groups:
       go:
         update-types:
@@ -213,7 +213,7 @@ updates:
       interval: monthly
     cooldown:
       default-days: 2
-    open-pull-requests-limit: 3
+    open-pull-requests-limit: 0 # version-update PRs disabled
     groups:
       go:
         update-types:
@@ -232,7 +232,7 @@ updates:
       interval: monthly
     cooldown:
       default-days: 2
-    open-pull-requests-limit: 3
+    open-pull-requests-limit: 0 # version-update PRs disabled
     groups:
       go:
         update-types:
@@ -253,7 +253,7 @@ updates:
       time: '09:00' # 9am UTC
     cooldown:
       default-days: 2
-    open-pull-requests-limit: 20
+    open-pull-requests-limit: 0 # version-update PRs disabled
     groups:
       rust:
         update-types:
@@ -272,7 +272,7 @@ updates:
       time: '09:00' # 9am UTC
     cooldown:
       default-days: 2
-    open-pull-requests-limit: 20
+    open-pull-requests-limit: 0 # version-update PRs disabled
     groups:
       rust:
         update-types:
@@ -291,7 +291,7 @@ updates:
       time: '09:00' # 9am UTC
     cooldown:
       default-days: 2
-    open-pull-requests-limit: 20
+    open-pull-requests-limit: 0 # version-update PRs disabled
     groups:
       rust:
         update-types:
@@ -310,7 +310,7 @@ updates:
       time: '09:00' # 9am UTC
     cooldown:
       default-days: 2
-    open-pull-requests-limit: 20
+    open-pull-requests-limit: 0 # version-update PRs disabled
     groups:
       rust:
         update-types:
@@ -354,8 +354,9 @@ updates:
           - 'electron*'
           - node-gyp
           - node-pty
-    open-pull-requests-limit: 20
+    open-pull-requests-limit: 0 # version-update PRs disabled
   - package-ecosystem: github-actions
+    open-pull-requests-limit: 0 # version-update PRs disabled
     directory: '/.github/workflows'
     schedule:
       interval: monthly
@@ -370,6 +371,7 @@ updates:
       - 'no-changelog'
 
   - package-ecosystem: github-actions
+    open-pull-requests-limit: 0 # version-update PRs disabled
     directory: '/.github/actions'
     schedule:
       interval: monthly
