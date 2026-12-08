@@ -1,0 +1,17 @@
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+deleted file mode 100644
+index 9fb9ce015eb7ef36f714b0cbfead3f8e0363d87e..0000000000000000000000000000000000000000
+diff --git a/index.js b/index.js
+index aecb72d02adcc32a77824b4f61428e2a5234124f..9bf7d0657d812dd29ef91a8e4037f80c5ce26d3a 100644
+--- a/index.js
++++ b/index.js
+@@ -1,8 +1,7 @@
+ 'use strict';
+ 
+ const path = require('path');
+-const { promisify } = require('util');
+-const glob = promisify(require('glob'));
++const glob = require('glob').glob;
+ const minimatch = require('minimatch');
+ const { defaults } = require('@istanbuljs/schema');
+ const isOutsideDir = require('./is-outside-dir');

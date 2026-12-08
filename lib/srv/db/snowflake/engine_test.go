@@ -26,7 +26,7 @@ import (
 	// Register Snowflake database driver.
 	// Do not move this dependency outside _test.go file. Doing so will create
 	// ocsp_response_cache.json in random places.
-	_ "github.com/snowflakedb/gosnowflake"
+	_ "github.com/snowflakedb/gosnowflake/v2"
 	"github.com/stretchr/testify/require"
 )
 
